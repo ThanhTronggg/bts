@@ -1,11 +1,11 @@
 --mode train
---model_name bts_eigen_v2_pytorch_test
---encoder densenet161_bts
+--model_name bts_eigen_v2_swin_tiny
+--encoder swin_tiny_bts
 --dataset kitti
---data_path ../../dataset/kitti_dataset/
---gt_path ../../dataset/kitti_dataset/data_depth_annotated/
+--data_path ../../dataset/bts-kitti-eigen/
+--gt_path ../../dataset/bts-kitti-eigen/data_depth_annotated/
 --filenames_file ../train_test_inputs/eigen_train_files_with_gt.txt
---batch_size 4
+--batch_size 8
 --num_epochs 50
 --learning_rate 1e-4
 --weight_decay 1e-2
@@ -24,10 +24,11 @@
 --log_freq 100
 --do_online_eval
 --eval_freq 500
---data_path_eval ../../dataset/kitti_dataset/
---gt_path_eval ../../dataset/kitti_dataset/data_depth_annotated/
+--data_path_eval ../../dataset/bts-kitti-eigen/
+--gt_path_eval ../../dataset/bts-kitti-eigen/data_depth_annotated/
 --filenames_file_eval ../train_test_inputs/eigen_test_files_with_gt.txt
 --min_depth_eval 1e-3
 --max_depth_eval 80
 --eval_summary_directory ./models/eval/
 --garg_crop
+--checkpoint_path /home/coder/data/trong/quynh/bts/pytorch/models/bts_eigen_v2_swin_tiny/model-144500

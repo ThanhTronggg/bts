@@ -35,7 +35,7 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel, weights_init_xavier, silog_loss
+from bts import BtsModel
 from bts_dataloader import *
 
 
@@ -60,8 +60,8 @@ parser.add_argument('--dataset',                   type=str,   help='dataset to 
 parser.add_argument('--data_path',                 type=str,   help='path to the data', required=True)
 parser.add_argument('--gt_path',                   type=str,   help='path to the groundtruth data', required=True)
 parser.add_argument('--filenames_file',            type=str,   help='path to the filenames text file', required=True)
-parser.add_argument('--input_height', type=int, help='input height', default=416)
-parser.add_argument('--input_width', type=int, help='input width', default=544)
+parser.add_argument('--input_height',              type=int,   help='input height', default=480)
+parser.add_argument('--input_width',               type=int,   help='input width',  default=640)
 parser.add_argument('--max_depth',                 type=float, help='maximum depth in estimation', default=10)
 
 # Log and save
@@ -105,7 +105,7 @@ parser.add_argument('--multiprocessing_distributed',           help='Use multi-p
 parser.add_argument('--do_online_eval',                        help='if set, perform online eval in every eval_freq steps', action='store_true')
 parser.add_argument('--data_path_eval',            type=str,   help='path to the data for online evaluation', required=False)
 parser.add_argument('--gt_path_eval',              type=str,   help='path to the groundtruth data for online evaluation', required=False)
-parser.add_argument('--filenames_file_eval', type=str, default='/content/drive/MyDrive/bts_master/train_test_inputs/nyudepthv2_test_files_with_gt.txt', help='path to the filenames text file for online evaluation', required=False)
+parser.add_argument('--filenames_file_eval',       type=str,   help='path to the filenames text file for online evaluation', required=False)
 parser.add_argument('--min_depth_eval',            type=float, help='minimum depth for evaluation', default=1e-3)
 parser.add_argument('--max_depth_eval',            type=float, help='maximum depth for evaluation', default=80)
 parser.add_argument('--eigen_crop',                            help='if set, crops according to Eigen NIPS14', action='store_true')
@@ -120,10 +120,18 @@ if sys.argv.__len__() == 2:
 else:
     args = parser.parse_args()
 
-if args.mode == 'train':
-    import sys
-    sys.path.insert(0, './bts/pytorch')
+if args.mode == 'train' and not args.checkpoint_path:
     from bts import *
+
+elif args.mode == 'train' and args.checkpoint_path:
+    model_dir = os.path.dirname(args.checkpoint_path)
+    model_name = os.path.basename(model_dir)
+    import sys
+    sys.path.append(model_dir)
+    for key, val in vars(__import__(model_name)).items():
+        if key.startswith('__') and key.endswith('__'):
+            continue
+        vars()[key] = val
 
 
 inv_normalize = transforms.Normalize(
@@ -156,15 +164,6 @@ def compute_errors(gt, pred):
     log10 = np.mean(err)
 
     return [silog, abs_rel, log10, rms, sq_rel, log_rms, d1, d2, d3]
-
-
-def block_print():
-    sys.stdout = open(os.devnull, 'w')
-
-
-def enable_print():
-    sys.stdout = sys.__stdout__
-
 
 def checkpoint_directory():
     return os.path.join(args.log_directory, args.model_name)
@@ -210,6 +209,13 @@ def resolve_checkpoint_path(checkpoint_path):
     if os.path.isfile(legacy_latest_path):
         return legacy_latest_path
     return checkpoint_path
+
+def block_print():
+    sys.stdout = open(os.devnull, 'w')
+
+
+def enable_print():
+    sys.stdout = sys.__stdout__
 
 
 def get_num_lines(file_path):
@@ -413,7 +419,7 @@ def main_worker(gpu, ngpus_per_node, args):
 
     model_just_loaded = False
     if args.checkpoint_path != '':
-        checkpoint_path = resolve_checkpoint_path(args.checkpoint_path)
+        checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) 
         if os.path.isfile(checkpoint_path):
             print("Loading checkpoint '{}'".format(checkpoint_path))
             if args.gpu is None:
@@ -462,9 +468,9 @@ def main_worker(gpu, ngpus_per_node, args):
     num_log_images = args.batch_size
     end_learning_rate = args.end_learning_rate if args.end_learning_rate != -1 else 0.1 * args.learning_rate
 
-    var_sum = [var.sum() for var in model.parameters() if var.requires_grad]
+    var_sum = [var.detach().sum().item() for var in model.parameters() if var.requires_grad]
     var_cnt = len(var_sum)
-    var_sum = sum(v.detach().cpu().item() if torch.is_tensor(v) else v for v in var_sum)
+    var_sum = sum(var_sum)
 
     print("Initial variables' sum: {:.3f}, avg: {:.3f}".format(var_sum, var_sum/var_cnt))
 
@@ -507,9 +513,9 @@ def main_worker(gpu, ngpus_per_node, args):
 
             duration += time.time() - before_op_time
             if global_step and global_step % args.log_freq == 0 and not model_just_loaded:
-                var_sum = [var.sum() for var in model.parameters() if var.requires_grad]
+                var_sum = [var.detach().sum().item() for var in model.parameters() if var.requires_grad]
                 var_cnt = len(var_sum)
-                var_sum = sum(v.detach().cpu().item() if torch.is_tensor(v) else v for v in var_sum)
+                var_sum = sum(var_sum)
                 examples_per_sec = args.batch_size / duration * args.log_freq
                 duration = 0
                 time_sofar = (time.time() - start_time) / 3600
@@ -543,6 +549,7 @@ def main_worker(gpu, ngpus_per_node, args):
                                            best_eval_steps)
                     print('Saved latest checkpoint: {}'.format(
                         os.path.join(checkpoint_directory(), 'model-{}'.format(global_step))))
+
 
             if args.do_online_eval and global_step and global_step % args.eval_freq == 0 and not model_just_loaded:
                 time.sleep(0.1)
