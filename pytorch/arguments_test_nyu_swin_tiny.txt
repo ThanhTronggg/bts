@@ -1,0 +1,9 @@
+--encoder swin_tiny_bts
+--data_path /home/coder/data/trong/quynh/bts/dataset/nyu_depth_v2/official_splits/test
+--dataset nyu
+--filenames_file /home/coder/data/trong/quynh/bts/train_test_inputs/nyudepthv2_official_test_files_with_gt.txt
+--model_name bts_nyu_v2_swin_tiny
+--checkpoint_path /home/coder/data/trong/quynh/bts/pytorch/models/bts_eigen_v2_swin_tiny/models/bts_nyu_v2_swin_tiny/model-4500-best_silog_14.49280
+--input_height 480
+--input_width 640
+--max_depth 10

@@ -1,0 +1,10 @@
+--encoder swin_tiny_bts
+--data_path /home/coder/data/trong/quynh/dataset/bts-kitti-eigen
+--dataset kitti
+--filenames_file /home/coder/data/trong/quynh/bts/train_test_inputs/eigen_test_files_matched.txt
+--model_name bts_eigen_v2_swin_tiny
+--checkpoint_path /home/coder/data/trong/quynh/bts/pytorch/models/bts_eigen_v2_swin_tiny/model-144500
+--input_height 352
+--input_width 1216
+--max_depth 80
+--do_kb_crop
