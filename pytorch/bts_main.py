@@ -39,6 +39,26 @@ from bts import BtsModel
 from bts_dataloader import *
 
 
+class berhu_loss(nn.Module):
+    def __init__(self, threshold_ratio=0.2):
+        super(berhu_loss, self).__init__()
+        self.threshold_ratio = threshold_ratio
+
+    def forward(self, depth_est, depth_gt, mask):
+        error = torch.abs(depth_est[mask] - depth_gt[mask])
+        if error.numel() == 0:
+            raise ValueError("BerHu loss requires at least one valid depth pixel")
+
+        threshold = self.threshold_ratio * error.detach().max()
+        threshold = threshold.clamp_min(torch.finfo(error.dtype).eps)
+        loss = torch.where(
+            error <= threshold,
+            error,
+            (error.square() + threshold.square()) / (2 * threshold)
+        )
+        return loss.mean()
+
+
 def convert_arg_line_to_args(arg_line):
     for arg in arg_line.split():
         if not arg.strip():
@@ -460,7 +480,7 @@ def main_worker(gpu, ngpus_per_node, args):
                 eval_summary_path = os.path.join(args.log_directory, 'eval')
             eval_summary_writer = SummaryWriter(eval_summary_path, flush_secs=30)
 
-    silog_criterion = silog_loss(variance_focus=args.variance_focus)
+    berhu_criterion = berhu_loss()
 
     start_time = time.time()
     duration = 0
@@ -497,7 +517,7 @@ def main_worker(gpu, ngpus_per_node, args):
             else:
                 mask = depth_gt > 1.0
 
-            loss = silog_criterion.forward(depth_est, depth_gt, mask.to(torch.bool))
+            loss = berhu_criterion(depth_est, depth_gt, mask.to(torch.bool))
             loss.backward()
             for param_group in optimizer.param_groups:
                 current_lr = (args.learning_rate - end_learning_rate) * (1 - global_step / num_total_steps) ** 0.9 + end_learning_rate
@@ -506,7 +526,7 @@ def main_worker(gpu, ngpus_per_node, args):
             optimizer.step()
 
             if not args.multiprocessing_distributed or (args.multiprocessing_distributed and args.rank % ngpus_per_node == 0):
-                print('[epoch][s/s_per_e/gs]: [{}][{}/{}/{}], lr: {:.12f}, loss: {:.12f}'.format(epoch, step, steps_per_epoch, global_step, current_lr, loss))
+                print('[epoch][s/s_per_e/gs]: [{}][{}/{}/{}], lr: {:.12f}, berhu_loss: {:.12f}'.format(epoch, step, steps_per_epoch, global_step, current_lr, loss))
                 if np.isnan(loss.cpu().item()):
                     print('NaN in loss occurred. Aborting training.')
                     return -1
@@ -522,12 +542,12 @@ def main_worker(gpu, ngpus_per_node, args):
                 training_time_left = (num_total_steps / global_step - 1.0) * time_sofar
                 if not args.multiprocessing_distributed or (args.multiprocessing_distributed and args.rank % ngpus_per_node == 0):
                     print("{}".format(args.model_name))
-                print_string = 'GPU: {} | examples/s: {:4.2f} | loss: {:.5f} | var sum: {:.3f} avg: {:.3f} | time elapsed: {:.2f}h | time left: {:.2f}h'
+                print_string = 'GPU: {} | examples/s: {:4.2f} | berhu_loss: {:.5f} | var sum: {:.3f} avg: {:.3f} | time elapsed: {:.2f}h | time left: {:.2f}h'
                 print(print_string.format(args.gpu, examples_per_sec, loss, var_sum, var_sum/var_cnt, time_sofar, training_time_left))
 
                 if not args.multiprocessing_distributed or (args.multiprocessing_distributed
                                                             and args.rank % ngpus_per_node == 0):
-                    writer.add_scalar('silog_loss', loss, global_step)
+                    writer.add_scalar('berhu_loss', loss, global_step)
                     writer.add_scalar('learning_rate', current_lr, global_step)
                     writer.add_scalar('var average', var_sum/var_cnt, global_step)
                     depth_gt = torch.where(depth_gt < 1e-3, depth_gt * 0 + 1e3, depth_gt)
