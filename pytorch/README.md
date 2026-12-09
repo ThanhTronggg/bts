@@ -146,10 +146,15 @@ The Swin-Tiny BTS model in `bts.py` emits Swin stage features
 at 1/4, 1/8, 1/16, and 1/32 resolution (96, 192, 384, and 768 channels). For a
 416 x 544 input these are 104 x 136, 52 x 68, 26 x 34, and 13 x 17. The existing
 encoder also creates the 1/2-resolution, 48-channel BTS skip from stage 1. GCG-Fusion
-runs between the Swin encoder and the original BTS decoder, projects and aligns the
-four stages, and returns feature maps at those same scales and channels. The decoder,
-LPG, and prediction tuple are unchanged. With GCG disabled, the encoder-to-decoder
-path and state-dict keys remain the baseline path.
+runs between the Swin encoder and the original BTS decoder. It projects and aligns
+the four stages to produce a shared feature, then maps a residual correction back
+to each original scale: `F_i_out = F_i + gamma_i * H_i(F_fused)`. The learnable
+`gamma_i` values start at `1e-3`, preserving each stage's scale-specific information
+while allowing fusion updates to grow during training. BTS still receives the
+original channels and spatial resolutions (`48x208x272`, `96x104x136`,
+`192x52x68`, `384x26x34`, `768x13x17` for the specified input). The decoder, LPG,
+and prediction tuple are unchanged. With GCG disabled, the encoder-to-decoder path
+and state-dict keys remain the baseline path.
 
 The options `--use_gcg_fusion`, `--gcg_channels`, `--gcg_gate_type`,
 `--gcg_beta`, `--gcg_ablation`, `--use_geometry_aux_loss`, and `--lambda_geo`
@@ -168,10 +173,15 @@ configure the experiment. `gcg_ablation` supports:
 Geometry heads estimate metric depth from RGB-derived feature maps only. Their
 normalized inverse-depth predictions supply the consistency gates; the optional
 auxiliary SILog loss resizes ground truth with nearest-neighbor sampling and masks
-invalid or over-maximum-depth pixels. The existing training objective remains
-unchanged when the auxiliary flag is absent (the current Swin training script uses
-BerHu, not SILog). Checkpoints record the GCG settings, and test/resume loads apply
-those settings before constructing the model; state dictionaries are loaded strictly.
+invalid or over-maximum-depth pixels. The existing training objective in the root
+`pytorch/bts_main.py` is BTS SILog; the auxiliary flag adds weighted geometry SILog
+without changing the original depth loss. When TensorBoard logging is enabled,
+geometry loss and predictions' mean/std/min/max are logged at the normal log
+interval. Gate mean and per-scale histograms are also logged, using spatially
+subsampled detached weights to bound memory and transfer overhead. Checkpoints
+record the GCG settings, and test/resume loads apply those settings before model
+construction; checkpoint deserialization explicitly trusts project checkpoint
+objects and uses `weights_only=False`.
 
 Run from the `pytorch` directory with the project's configured PyTorch environment:
 
@@ -189,10 +199,10 @@ python bts_main.py arguments_train_nyu_official_gcg_aux.txt
 python -m unittest -v test_gcg_fusion.py
 ```
 
-With `gcg_channels=128`, the full consistency model adds 371,108 trainable
-parameters: 184,832 projection, 516 geometry-head, and 185,760 output-head
-parameters. BTS decoder and encoder parameter counts are otherwise unchanged;
-the complete model count is baseline count + 371,108. The full baseline count is
+With `gcg_channels=128`, the full consistency model adds 371,112 trainable
+parameters: 184,832 projection, 516 geometry-head, 185,760 output-head, and four
+learnable residual scales. BTS decoder and encoder parameter counts are otherwise
+unchanged; the complete model count is baseline count + 371,112. The full baseline count is
 printed at startup by `bts_main.py`. Runtime training/inference still requires the
 TorchVision build compatible with the installed PyTorch and the pretrained
 Swin-Tiny weights.

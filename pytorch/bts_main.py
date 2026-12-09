@@ -35,7 +35,7 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel, geometry_auxiliary_silog_loss
+from bts import BtsModel, geometry_auxiliary_silog_loss, load_gcg_config
 from bts_dataloader import *
 
 
@@ -183,6 +183,42 @@ def gcg_checkpoint_config():
         'gcg_ablation', 'use_geometry_aux_loss', 'lambda_geo'
     )
     return {name: getattr(args, name) for name in names}
+
+
+def write_gcg_diagnostics(writer, diagnostics, global_step):
+    for scale, depth in enumerate(diagnostics.get('geometry_depths') or []):
+        detached = depth.detach()
+        stats = torch.stack((
+            detached.mean(),
+            detached.std(unbiased=False),
+            detached.amin(),
+            detached.amax(),
+        )).cpu().tolist()
+        for name, value in zip(('mean', 'std', 'min', 'max'), stats):
+            writer.add_scalar(
+                'gcg/geometry_scale_{}/{}'.format(scale + 1, name),
+                value, global_step
+            )
+
+    gate_weights = diagnostics.get('gate_weights')
+    if gate_weights is None:
+        return
+    detached = gate_weights.detach()
+    means = detached.mean(dim=(0, 2, 3)).cpu().tolist()
+    height, width = detached.shape[-2:]
+    stride_h = max(1, height // 32)
+    stride_w = max(1, width // 32)
+    for scale, mean in enumerate(means):
+        writer.add_scalar(
+            'gcg/gate_scale_{}/mean'.format(scale + 1), mean, global_step
+        )
+        sampled = detached[
+            :, scale, ::stride_h, ::stride_w
+        ].reshape(-1).cpu()
+        writer.add_histogram(
+            'gcg/gate_scale_{}/distribution'.format(scale + 1),
+            sampled, global_step
+        )
 
 
 def save_latest_checkpoint(model, optimizer, global_step,
@@ -397,9 +433,10 @@ def main_worker(gpu, ngpus_per_node, args):
     checkpoint = None
     checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) if args.checkpoint_path else ''
     if checkpoint_path and os.path.isfile(checkpoint_path):
-        checkpoint = torch.load(checkpoint_path, map_location='cpu')
-        for name, value in checkpoint.get('gcg_config', {}).items():
-            setattr(args, name, value)
+        checkpoint = torch.load(
+            checkpoint_path, map_location='cpu', weights_only=False
+        )
+        load_gcg_config(args, checkpoint)
 
     if args.lambda_geo < 0:
         raise ValueError('lambda_geo must be non-negative')
@@ -530,9 +567,27 @@ def main_worker(gpu, ngpus_per_node, args):
             focal = torch.autograd.Variable(sample_batched['focal'].cuda(args.gpu, non_blocking=True))
             depth_gt = torch.autograd.Variable(sample_batched['depth'].cuda(args.gpu, non_blocking=True))
 
+            log_gcg_diagnostics = (
+                args.use_gcg_fusion
+                and global_step
+                and global_step % args.log_freq == 0
+                and not model_just_loaded
+            )
+            diagnostics = None
+            geometry_loss = None
             if args.use_geometry_aux_loss:
-                outputs, geometry_depths = model(
-                    image, focal, return_geometry=True
+                if log_gcg_diagnostics:
+                    outputs, geometry_depths, diagnostics = model(
+                        image, focal, return_geometry=True,
+                        return_diagnostics=True
+                    )
+                else:
+                    outputs, geometry_depths = model(
+                        image, focal, return_geometry=True
+                    )
+            elif log_gcg_diagnostics:
+                outputs, diagnostics = model(
+                    image, focal, return_diagnostics=True
                 )
             else:
                 outputs = model(image, focal)
@@ -581,6 +636,15 @@ def main_worker(gpu, ngpus_per_node, args):
                     writer.add_scalar('silog_loss', loss, global_step)
                     writer.add_scalar('learning_rate', current_lr, global_step)
                     writer.add_scalar('var average', var_sum/var_cnt, global_step)
+                    if geometry_loss is not None:
+                        writer.add_scalar(
+                            'geometry_aux_loss', geometry_loss.detach().item(),
+                            global_step
+                        )
+                    if diagnostics is not None:
+                        write_gcg_diagnostics(
+                            writer, diagnostics, global_step
+                        )
                     depth_gt = torch.where(depth_gt < 1e-3, depth_gt * 0 + 1e3, depth_gt)
                     for i in range(num_log_images):
                         writer.add_image('depth_gt/image/{}'.format(i), normalize_result(1/depth_gt[i, :, :, :].data), global_step)

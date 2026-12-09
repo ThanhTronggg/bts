@@ -27,6 +27,7 @@ import torch
 import torch.nn as nn
 from torch.autograd import Variable
 from bts_dataloader import *
+from bts import load_gcg_config
 
 import errno
 import matplotlib.pyplot as plt
@@ -86,9 +87,10 @@ def test(params):
     args.mode = 'test'
     dataloader = BtsDataLoader(args, 'test')
 
-    checkpoint = torch.load(args.checkpoint_path, map_location='cpu')
-    for name, value in checkpoint.get('gcg_config', {}).items():
-        setattr(args, name, value)
+    checkpoint = torch.load(
+        args.checkpoint_path, map_location='cpu', weights_only=False
+    )
+    load_gcg_config(args, checkpoint)
 
     model = BtsModel(params=args)
     model = torch.nn.DataParallel(model)

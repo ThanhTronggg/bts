@@ -73,6 +73,12 @@ def geometry_auxiliary_silog_loss(geometry_depths, depth_gt, params):
     return torch.stack(losses).mean()
 
 
+def load_gcg_config(params, checkpoint):
+    for name, value in checkpoint.get('gcg_config', {}).items():
+        setattr(params, name, value)
+    return params
+
+
 class atrous_conv(nn.Sequential):
     def __init__(self, in_channels, out_channels, dilation, apply_bn_first=True):
         super(atrous_conv, self).__init__()
@@ -411,6 +417,9 @@ class geometry_consistency_fusion(nn.Module):
             nn.Conv2d(self.channels, channels, kernel_size=1)
             for channels in feature_channels
         ])
+        self.residual_scales = nn.Parameter(
+            torch.full((len(feature_channels),), 1e-3)
+        )
 
     @staticmethod
     def _resize(feature, size):
@@ -443,7 +452,7 @@ class geometry_consistency_fusion(nn.Module):
             normalized_inverse_depths.append(self._resize(inverse_depth, size))
         return depth_predictions, normalized_inverse_depths
 
-    def forward(self, features):
+    def forward(self, features, return_diagnostics=False):
         if len(features) != 4:
             raise ValueError('GCG-Fusion expects the four Swin stage features')
         projected = [
@@ -453,52 +462,62 @@ class geometry_consistency_fusion(nn.Module):
         common_size = projected[0].shape[-2:]
 
         if self.ablation == 'projection':
-            return [
-                output(self._resize(feature, target.shape[-2:]))
-                for feature, output, target in zip(
-                    projected, self.output_heads, features
+            fused_features = [
+                self._resize(feature, common_size) for feature in projected
+            ]
+            geometry_depths = None
+            gate_weights = None
+        else:
+            aligned = [self._resize(feature, common_size) for feature in projected]
+            geometry_depths = None
+            if self.geometry_heads:
+                geometry_depths, normalized_geometry = self._geometry_predictions(
+                    projected, common_size
                 )
-            ], None
-
-        aligned = [self._resize(feature, common_size) for feature in projected]
-        geometry_depths = None
-        if self.geometry_heads:
-            geometry_depths, normalized_geometry = self._geometry_predictions(
-                projected, common_size
-            )
-        else:
-            normalized_geometry = None
-
-        if self.ablation == 'consistency':
-            gradients = [
-                self._spatial_gradient(geometry)
-                for geometry in normalized_geometry
-            ]
-            geometry_descriptors = [
-                torch.cat((geometry, gradient[0], gradient[1]), dim=1)
-                for geometry, gradient in zip(normalized_geometry, gradients)
-            ]
-            consensus = torch.stack(geometry_descriptors, dim=0).mean(dim=0)
-            error = torch.cat([
-                (geometry - consensus).abs().sum(dim=1, keepdim=True)
-                for geometry in geometry_descriptors
-            ], dim=1)
-            if self.gate_type == 'global':
-                logits = -self.beta * error.mean(dim=(-2, -1), keepdim=True)
             else:
-                logits = -self.beta * error
-            weights = torch.softmax(logits, dim=1)
-            fused = sum(
-                weights[:, index:index + 1] * aligned[index]
-                for index in range(len(aligned))
-            )
-        else:
-            fused = torch.stack(aligned, dim=0).mean(dim=0)
+                normalized_geometry = None
 
-        return [
-            output(self._resize(fused, target.shape[-2:]))
-            for output, target in zip(self.output_heads, features)
-        ], geometry_depths
+            gate_weights = None
+            if self.ablation == 'consistency':
+                gradients = [
+                    self._spatial_gradient(geometry)
+                    for geometry in normalized_geometry
+                ]
+                geometry_descriptors = [
+                    torch.cat((geometry, gradient[0], gradient[1]), dim=1)
+                    for geometry, gradient in zip(normalized_geometry, gradients)
+                ]
+                consensus = torch.stack(geometry_descriptors, dim=0).mean(dim=0)
+                error = torch.cat([
+                    (geometry - consensus).abs().sum(dim=1, keepdim=True)
+                    for geometry in geometry_descriptors
+                ], dim=1)
+                if self.gate_type == 'global':
+                    logits = -self.beta * error.mean(dim=(-2, -1), keepdim=True)
+                else:
+                    logits = -self.beta * error
+                gate_weights = torch.softmax(logits, dim=1)
+                fused = sum(
+                    gate_weights[:, index:index + 1] * aligned[index]
+                    for index in range(len(aligned))
+                )
+            else:
+                fused = torch.stack(aligned, dim=0).mean(dim=0)
+            fused_features = [fused] * len(features)
+
+        outputs = []
+        for index, (feature, fused, head) in enumerate(
+            zip(features, fused_features, self.output_heads)
+        ):
+            correction = head(self._resize(fused, feature.shape[-2:]))
+            outputs.append(
+                feature + self.residual_scales[index] * correction
+            )
+        return (
+            outputs,
+            geometry_depths,
+            gate_weights if return_diagnostics else None,
+        )
 
 
 class BtsModel(nn.Module):
@@ -514,19 +533,39 @@ class BtsModel(nn.Module):
             )
         self.decoder = bts(params, self.encoder.feat_out_channels, params.bts_size)
 
-    def forward(self, x, focal, return_geometry=False):
+    def forward(
+        self, x, focal, return_geometry=False, return_diagnostics=False
+    ):
         skip_feat = self.encoder(x)
         geometry_depths = None
+        gate_weights = None
         if self.gcg_fusion is not None:
-            fused_features, geometry_depths = self.gcg_fusion(skip_feat[1:])
+            fused_features, geometry_depths, gate_weights = self.gcg_fusion(
+                skip_feat[1:], return_diagnostics=return_diagnostics
+            )
             stage2 = self.encoder.swin_h2_adapter(fused_features[0])
             skip_feat = [stage2] + fused_features
         outputs = self.decoder(skip_feat, focal)
+        if return_diagnostics:
+            if self.gcg_fusion is None:
+                raise ValueError('GCG diagnostics require GCG-Fusion')
+            diagnostics = {
+                'gate_weights': gate_weights,
+                'geometry_depths': geometry_depths,
+            }
+        if return_geometry and return_diagnostics:
+            if geometry_depths is None:
+                raise ValueError(
+                    'Geometry predictions are unavailable for this GCG ablation'
+                )
+            return outputs, geometry_depths, diagnostics
         if return_geometry:
             if geometry_depths is None:
                 raise ValueError(
                     'Geometry predictions are unavailable for this GCG ablation'
                 )
             return outputs, geometry_depths
+        if return_diagnostics:
+            return outputs, diagnostics
         return outputs
     
