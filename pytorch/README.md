@@ -140,6 +140,63 @@ Simply change the argument '--encoder' in arguments_train_*.txt with your choice
 
 Note: Modify arguments '--encoder', '--model_name', '--checkpoint_path' and '--pred_path' accordingly.
 
+## Swin-Tiny GCG-Fusion
+
+The Swin-Tiny BTS model in `bts.py` emits Swin stage features
+at 1/4, 1/8, 1/16, and 1/32 resolution (96, 192, 384, and 768 channels). For a
+416 x 544 input these are 104 x 136, 52 x 68, 26 x 34, and 13 x 17. The existing
+encoder also creates the 1/2-resolution, 48-channel BTS skip from stage 1. GCG-Fusion
+runs between the Swin encoder and the original BTS decoder, projects and aligns the
+four stages, and returns feature maps at those same scales and channels. The decoder,
+LPG, and prediction tuple are unchanged. With GCG disabled, the encoder-to-decoder
+path and state-dict keys remain the baseline path.
+
+The options `--use_gcg_fusion`, `--gcg_channels`, `--gcg_gate_type`,
+`--gcg_beta`, `--gcg_ablation`, `--use_geometry_aux_loss`, and `--lambda_geo`
+configure the experiment. `gcg_ablation` supports:
+
+| Experiment | Settings |
+|---|---|
+| E0 baseline | omit `--use_gcg_fusion` |
+| E1 projection only | `--use_gcg_fusion --gcg_ablation projection` |
+| E2 normal fusion | `--use_gcg_fusion --gcg_ablation normal` |
+| E3 geometry estimation | `--use_gcg_fusion --gcg_ablation geometry --use_geometry_aux_loss` |
+| E4 global consistency gate | `--use_gcg_fusion --gcg_ablation consistency --gcg_gate_type global` |
+| E5 spatial consistency gate | `--use_gcg_fusion --gcg_ablation consistency --gcg_gate_type spatial` |
+| E6 spatial gate and geometry loss | E5 plus `--use_geometry_aux_loss --lambda_geo 0.1` |
+
+Geometry heads estimate metric depth from RGB-derived feature maps only. Their
+normalized inverse-depth predictions supply the consistency gates; the optional
+auxiliary SILog loss resizes ground truth with nearest-neighbor sampling and masks
+invalid or over-maximum-depth pixels. The existing training objective remains
+unchanged when the auxiliary flag is absent (the current Swin training script uses
+BerHu, not SILog). Checkpoints record the GCG settings, and test/resume loads apply
+those settings before constructing the model; state dictionaries are loaded strictly.
+
+Run from the `pytorch` directory with the project's configured PyTorch environment:
+
+```shell
+# Baseline (the existing official-split arguments, extended to 100 epochs)
+python bts_main.py arguments_train_nyu_official_100.txt
+
+# E5 spatial consistency gating, 100 epochs
+python bts_main.py arguments_train_nyu_official_gcg.txt
+
+# E6 spatial gate and auxiliary geometry SILog
+python bts_main.py arguments_train_nyu_official_gcg_aux.txt
+
+# Focused CPU smoke tests
+python -m unittest -v test_gcg_fusion.py
+```
+
+With `gcg_channels=128`, the full consistency model adds 371,108 trainable
+parameters: 184,832 projection, 516 geometry-head, and 185,760 output-head
+parameters. BTS decoder and encoder parameter counts are otherwise unchanged;
+the complete model count is baseline count + 371,108. The full baseline count is
+printed at startup by `bts_main.py`. Runtime training/inference still requires the
+TorchVision build compatible with the installed PyTorch and the pretrained
+Swin-Tiny weights.
+
 ## License
 Copyright (C) 2019 Jin Han Lee, Myung-Kyu Han, Dong Wook Ko and Il Hong Suh \
 This Software is licensed under GPL-3.0-or-later.

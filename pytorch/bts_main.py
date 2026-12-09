@@ -35,7 +35,7 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel
+from bts import BtsModel, geometry_auxiliary_silog_loss
 from bts_dataloader import *
 
 
@@ -83,6 +83,14 @@ parser.add_argument('--num_epochs',                type=int,   help='number of e
 parser.add_argument('--learning_rate',             type=float, help='initial learning rate', default=1e-4)
 parser.add_argument('--end_learning_rate',         type=float, help='end learning rate', default=-1)
 parser.add_argument('--variance_focus',            type=float, help='lambda in paper: [0, 1], higher value more focus on minimizing variance of error', default=0.85)
+parser.add_argument('--use_gcg_fusion',             action='store_true', help='enable GCG-Fusion')
+parser.add_argument('--gcg_channels',               type=int, default=128, help='shared GCG feature channels')
+parser.add_argument('--gcg_gate_type',              choices=('spatial', 'global'), default='spatial', help='GCG gate granularity')
+parser.add_argument('--gcg_beta',                   type=float, default=4.0, help='GCG disagreement temperature')
+parser.add_argument('--gcg_ablation',               choices=('projection', 'normal', 'geometry', 'consistency'),
+                                                               default='consistency', help='GCG ablation')
+parser.add_argument('--use_geometry_aux_loss',      action='store_true', help='add auxiliary geometry SILog supervision')
+parser.add_argument('--lambda_geo',                 type=float, default=0.1, help='weight of auxiliary geometry SILog loss')
 
 # Preprocessing
 parser.add_argument('--do_random_rotate',                      help='if set, will perform random rotation for augmentation', action='store_true')
@@ -169,6 +177,14 @@ def checkpoint_directory():
     return os.path.join(args.log_directory, args.model_name)
 
 
+def gcg_checkpoint_config():
+    names = (
+        'use_gcg_fusion', 'gcg_channels', 'gcg_gate_type', 'gcg_beta',
+        'gcg_ablation', 'use_geometry_aux_loss', 'lambda_geo'
+    )
+    return {name: getattr(args, name) for name in names}
+
+
 def save_latest_checkpoint(model, optimizer, global_step,
                            best_eval_measures_higher_better,
                            best_eval_measures_lower_better, best_eval_steps):
@@ -185,6 +201,7 @@ def save_latest_checkpoint(model, optimizer, global_step,
     checkpoint = {'global_step': global_step,
                   'model': model.state_dict(),
                   'optimizer': optimizer.state_dict(),
+                  'gcg_config': gcg_checkpoint_config(),
                   'best_eval_measures_higher_better': best_eval_measures_higher_better,
                   'best_eval_measures_lower_better': best_eval_measures_lower_better,
                   'best_eval_steps': best_eval_steps}
@@ -377,8 +394,29 @@ def main_worker(gpu, ngpus_per_node, args):
             args.rank = args.rank * ngpus_per_node + gpu
         dist.init_process_group(backend=args.dist_backend, init_method=args.dist_url, world_size=args.world_size, rank=args.rank)
 
+    checkpoint = None
+    checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) if args.checkpoint_path else ''
+    if checkpoint_path and os.path.isfile(checkpoint_path):
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        for name, value in checkpoint.get('gcg_config', {}).items():
+            setattr(args, name, value)
+
+    if args.lambda_geo < 0:
+        raise ValueError('lambda_geo must be non-negative')
+    if args.use_geometry_aux_loss and not args.use_gcg_fusion:
+        raise ValueError('Geometry auxiliary loss requires GCG-Fusion')
+    if (args.use_geometry_aux_loss
+            and args.gcg_ablation not in ('geometry', 'consistency')):
+        raise ValueError(
+            'Geometry auxiliary loss requires geometry or consistency ablation'
+        )
+
     # Create model
     model = BtsModel(args)
+    if args.use_gcg_fusion and getattr(model, 'gcg_fusion', None) is None:
+        raise ValueError(
+            'The selected model implementation does not support GCG-Fusion'
+        )
     model.train()
     model.decoder.apply(weights_init_xavier)
     set_misc(model)
@@ -413,22 +451,24 @@ def main_worker(gpu, ngpus_per_node, args):
     best_eval_steps = np.zeros(9, dtype=np.int32)
 
     # Training parameters
-    optimizer = torch.optim.AdamW([{'params': model.module.encoder.parameters(), 'weight_decay': args.weight_decay},
-                                   {'params': model.module.decoder.parameters(), 'weight_decay': 0}],
-                                  lr=args.learning_rate, eps=args.adam_eps)
+    optimizer_groups = [
+        {'params': model.module.encoder.parameters(), 'weight_decay': args.weight_decay},
+        {'params': model.module.decoder.parameters(), 'weight_decay': 0},
+    ]
+    if getattr(model.module, 'gcg_fusion', None) is not None:
+        optimizer_groups.append({
+            'params': model.module.gcg_fusion.parameters(), 'weight_decay': 0
+        })
+    optimizer = torch.optim.AdamW(
+        optimizer_groups, lr=args.learning_rate, eps=args.adam_eps
+    )
 
     model_just_loaded = False
     if args.checkpoint_path != '':
-        checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) 
-        if os.path.isfile(checkpoint_path):
+        if checkpoint is not None:
             print("Loading checkpoint '{}'".format(checkpoint_path))
-            if args.gpu is None:
-                checkpoint = torch.load(checkpoint_path)
-            else:
-                loc = 'cuda:{}'.format(args.gpu)
-                checkpoint = torch.load(checkpoint_path, map_location=loc)
             global_step = checkpoint['global_step']
-            model.load_state_dict(checkpoint['model'])
+            model.load_state_dict(checkpoint['model'], strict=True)
             optimizer.load_state_dict(checkpoint['optimizer'])
             try:
                 best_eval_measures_higher_better = checkpoint['best_eval_measures_higher_better'].cpu()
@@ -439,7 +479,7 @@ def main_worker(gpu, ngpus_per_node, args):
 
             print("Loaded checkpoint '{}' (global_step {})".format(checkpoint_path, checkpoint['global_step']))
         else:
-            print("No checkpoint found at '{}'".format(checkpoint_path))
+            print("No checkpoint found at '{}'".format(args.checkpoint_path))
         model_just_loaded = True
 
     if args.retrain:
@@ -490,14 +530,25 @@ def main_worker(gpu, ngpus_per_node, args):
             focal = torch.autograd.Variable(sample_batched['focal'].cuda(args.gpu, non_blocking=True))
             depth_gt = torch.autograd.Variable(sample_batched['depth'].cuda(args.gpu, non_blocking=True))
 
-            lpg8x8, lpg4x4, lpg2x2, reduc1x1, depth_est = model(image, focal)
+            if args.use_geometry_aux_loss:
+                outputs, geometry_depths = model(
+                    image, focal, return_geometry=True
+                )
+            else:
+                outputs = model(image, focal)
 
             if args.dataset == 'nyu':
                 mask = depth_gt > 0.1
             else:
                 mask = depth_gt > 1.0
 
+            lpg8x8, lpg4x4, lpg2x2, reduc1x1, depth_est = outputs
             loss = silog_criterion.forward(depth_est, depth_gt, mask.to(torch.bool))
+            if args.use_geometry_aux_loss:
+                geometry_loss = geometry_auxiliary_silog_loss(
+                    geometry_depths, depth_gt, args
+                )
+                loss = loss + args.lambda_geo * geometry_loss
             loss.backward()
             for param_group in optimizer.param_groups:
                 current_lr = (args.learning_rate - end_learning_rate) * (1 - global_step / num_total_steps) ** 0.9 + end_learning_rate
@@ -580,6 +631,7 @@ def main_worker(gpu, ngpus_per_node, args):
                             checkpoint = {'global_step': global_step,
                                           'model': model.state_dict(),
                                           'optimizer': optimizer.state_dict(),
+                                          'gcg_config': gcg_checkpoint_config(),
                                           'best_eval_measures_higher_better': best_eval_measures_higher_better,
                                           'best_eval_measures_lower_better': best_eval_measures_lower_better,
                                           'best_eval_steps': best_eval_steps

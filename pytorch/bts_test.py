@@ -85,12 +85,14 @@ def test(params):
     """Test function."""
     args.mode = 'test'
     dataloader = BtsDataLoader(args, 'test')
-    
+
+    checkpoint = torch.load(args.checkpoint_path, map_location='cpu')
+    for name, value in checkpoint.get('gcg_config', {}).items():
+        setattr(args, name, value)
+
     model = BtsModel(params=args)
     model = torch.nn.DataParallel(model)
-    
-    checkpoint = torch.load(args.checkpoint_path)
-    model.load_state_dict(checkpoint['model'])
+    model.load_state_dict(checkpoint['model'], strict=True)
     model.eval()
     model.cuda()
 

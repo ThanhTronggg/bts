@@ -48,6 +48,31 @@ class silog_loss(nn.Module):
         return torch.sqrt((d ** 2).mean() - self.variance_focus * (d.mean() ** 2)) * 10.0
 
 
+def geometry_auxiliary_silog_loss(geometry_depths, depth_gt, params):
+    min_depth = 0.1 if params.dataset == 'nyu' else 1.0
+    max_depth = params.max_depth
+    losses = []
+    for prediction in geometry_depths:
+        target = torch_nn_func.interpolate(
+            depth_gt, size=prediction.shape[-2:], mode='nearest'
+        )
+        valid = (target > min_depth) & (target <= max_depth)
+        if not valid.any():
+            raise ValueError('Geometry SILog loss requires valid depth pixels')
+        predicted_depth = prediction.clamp(min=min_depth, max=max_depth)
+        difference = (
+            torch.log(predicted_depth[valid]) - torch.log(target[valid])
+        )
+        silog = (
+            difference.square().mean()
+            - params.variance_focus * difference.mean().square()
+        ).clamp_min(torch.finfo(difference.dtype).tiny).sqrt() * 10.0
+        losses.append(silog)
+    if not losses:
+        raise ValueError('Geometry SILog loss requires geometry predictions')
+    return torch.stack(losses).mean()
+
+
 class atrous_conv(nn.Sequential):
     def __init__(self, in_channels, out_channels, dilation, apply_bn_first=True):
         super(atrous_conv, self).__init__()
@@ -347,13 +372,161 @@ class encoder(nn.Module):
         return skip_feat
     
 
+class geometry_consistency_fusion(nn.Module):
+    """Fuse the four Swin stages and adapt them to the BTS skip interfaces."""
+
+    def __init__(self, feature_channels, params):
+        super(geometry_consistency_fusion, self).__init__()
+        self.channels = int(params.gcg_channels)
+        self.beta = float(params.gcg_beta)
+        self.gate_type = params.gcg_gate_type
+        self.ablation = params.gcg_ablation
+        if self.channels < 1:
+            raise ValueError('gcg_channels must be positive')
+        if self.beta < 0:
+            raise ValueError('gcg_beta must be non-negative')
+        if self.gate_type not in ('spatial', 'global'):
+            raise ValueError('gcg_gate_type must be spatial or global')
+        if self.ablation not in ('projection', 'normal', 'geometry', 'consistency'):
+            raise ValueError(
+                'gcg_ablation must be projection, normal, geometry, or consistency'
+            )
+
+        self.min_depth = 0.1 if params.dataset == 'nyu' else 1.0
+        self.max_depth = float(params.max_depth)
+        if not 0 < self.min_depth < self.max_depth:
+            raise ValueError('GCG depth limits must satisfy 0 < min_depth < max_depth')
+
+        self.projections = nn.ModuleList([
+            nn.Conv2d(channels, self.channels, kernel_size=1)
+            for channels in feature_channels
+        ])
+        self.geometry_heads = nn.ModuleList()
+        if self.ablation in ('geometry', 'consistency'):
+            self.geometry_heads = nn.ModuleList([
+                nn.Conv2d(self.channels, 1, kernel_size=1)
+                for _ in feature_channels
+            ])
+        self.output_heads = nn.ModuleList([
+            nn.Conv2d(self.channels, channels, kernel_size=1)
+            for channels in feature_channels
+        ])
+
+    @staticmethod
+    def _resize(feature, size):
+        if feature.shape[-2:] == size:
+            return feature
+        return torch_nn_func.interpolate(
+            feature, size=size, mode='bilinear', align_corners=False
+        )
+
+    @staticmethod
+    def _spatial_gradient(value):
+        dx = value[..., 1:] - value[..., :-1]
+        dy = value[..., 1:, :] - value[..., :-1, :]
+        dx = torch_nn_func.pad(dx, (0, 1, 0, 0), mode='replicate')
+        dy = torch_nn_func.pad(dy, (0, 0, 0, 1), mode='replicate')
+        return dx, dy
+
+    def _geometry_predictions(self, projected, size):
+        depth_predictions = []
+        normalized_inverse_depths = []
+        for feature, head in zip(projected, self.geometry_heads):
+            depth = self.min_depth + torch.sigmoid(head(feature)) * (
+                self.max_depth - self.min_depth
+            )
+            inverse_depth = depth.reciprocal()
+            inverse_depth = inverse_depth / inverse_depth.mean(
+                dim=(-2, -1), keepdim=True
+            ).clamp_min(torch.finfo(inverse_depth.dtype).eps)
+            depth_predictions.append(depth)
+            normalized_inverse_depths.append(self._resize(inverse_depth, size))
+        return depth_predictions, normalized_inverse_depths
+
+    def forward(self, features):
+        if len(features) != 4:
+            raise ValueError('GCG-Fusion expects the four Swin stage features')
+        projected = [
+            projection(feature)
+            for projection, feature in zip(self.projections, features)
+        ]
+        common_size = projected[0].shape[-2:]
+
+        if self.ablation == 'projection':
+            return [
+                output(self._resize(feature, target.shape[-2:]))
+                for feature, output, target in zip(
+                    projected, self.output_heads, features
+                )
+            ], None
+
+        aligned = [self._resize(feature, common_size) for feature in projected]
+        geometry_depths = None
+        if self.geometry_heads:
+            geometry_depths, normalized_geometry = self._geometry_predictions(
+                projected, common_size
+            )
+        else:
+            normalized_geometry = None
+
+        if self.ablation == 'consistency':
+            gradients = [
+                self._spatial_gradient(geometry)
+                for geometry in normalized_geometry
+            ]
+            geometry_descriptors = [
+                torch.cat((geometry, gradient[0], gradient[1]), dim=1)
+                for geometry, gradient in zip(normalized_geometry, gradients)
+            ]
+            consensus = torch.stack(geometry_descriptors, dim=0).mean(dim=0)
+            error = torch.cat([
+                (geometry - consensus).abs().sum(dim=1, keepdim=True)
+                for geometry in geometry_descriptors
+            ], dim=1)
+            if self.gate_type == 'global':
+                logits = -self.beta * error.mean(dim=(-2, -1), keepdim=True)
+            else:
+                logits = -self.beta * error
+            weights = torch.softmax(logits, dim=1)
+            fused = sum(
+                weights[:, index:index + 1] * aligned[index]
+                for index in range(len(aligned))
+            )
+        else:
+            fused = torch.stack(aligned, dim=0).mean(dim=0)
+
+        return [
+            output(self._resize(fused, target.shape[-2:]))
+            for output, target in zip(self.output_heads, features)
+        ], geometry_depths
+
+
 class BtsModel(nn.Module):
     def __init__(self, params):
         super(BtsModel, self).__init__()
         self.encoder = encoder(params)
+        self.gcg_fusion = None
+        if getattr(params, 'use_gcg_fusion', False):
+            if params.encoder != 'swin_tiny_bts':
+                raise ValueError('GCG-Fusion currently requires the Swin-Tiny encoder')
+            self.gcg_fusion = geometry_consistency_fusion(
+                self.encoder.feat_out_channels[1:], params
+            )
         self.decoder = bts(params, self.encoder.feat_out_channels, params.bts_size)
 
-    def forward(self, x, focal):
+    def forward(self, x, focal, return_geometry=False):
         skip_feat = self.encoder(x)
-        return self.decoder(skip_feat, focal)
+        geometry_depths = None
+        if self.gcg_fusion is not None:
+            fused_features, geometry_depths = self.gcg_fusion(skip_feat[1:])
+            stage2 = self.encoder.swin_h2_adapter(fused_features[0])
+            skip_feat = [stage2] + fused_features
+        outputs = self.decoder(skip_feat, focal)
+        if return_geometry:
+            if geometry_depths is None:
+                raise ValueError(
+                    'Geometry predictions are unavailable for this GCG ablation'
+                )
+            return outputs, geometry_depths
+        return outputs
     
