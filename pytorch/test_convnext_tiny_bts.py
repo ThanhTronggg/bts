@@ -1,5 +1,9 @@
 import unittest
 from io import BytesIO
+import importlib
+import os
+import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,6 +29,75 @@ def make_params(**overrides):
 
 
 class ConvNeXtTinyBtsTests(unittest.TestCase):
+    def test_failed_checkpoint_save_preserves_previous_latest(self):
+        with patch.object(sys, 'argv', [
+            'bts_main.py',
+            '--data_path', '.',
+            '--gt_path', '.',
+            '--filenames_file', 'unused.txt',
+        ]):
+            training = importlib.import_module('bts_main')
+
+        model = torch.nn.Linear(2, 1)
+        optimizer = torch.optim.Adam(model.parameters())
+        best_higher = torch.zeros(3)
+        best_lower = torch.zeros(6)
+        best_steps = [0] * 9
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            checkpoint_args = SimpleNamespace(
+                log_directory=output_dir,
+                model_name='convnext_checkpoint_test',
+                use_gcg_fusion=False,
+                gcg_channels=128,
+                gcg_gate_type='spatial',
+                gcg_beta=4.0,
+                gcg_ablation='consistency',
+                use_geometry_aux_loss=False,
+                lambda_geo=0.1,
+            )
+            model_dir = os.path.join(
+                output_dir, checkpoint_args.model_name
+            )
+            os.makedirs(model_dir)
+            previous_path = os.path.join(model_dir, 'model-500')
+            previous_contents = b'previous valid checkpoint'
+            with open(previous_path, 'wb') as checkpoint_file:
+                checkpoint_file.write(previous_contents)
+            legacy_path = os.path.join(model_dir, 'model-latest')
+            with open(legacy_path, 'wb') as checkpoint_file:
+                checkpoint_file.write(b'legacy checkpoint')
+
+            with patch.object(training, 'args', checkpoint_args):
+                with patch.object(
+                    training.torch, 'save',
+                    side_effect=OSError('simulated checkpoint write failure')
+                ):
+                    with self.assertRaises(OSError):
+                        training.save_latest_checkpoint(
+                            model, optimizer, 1000, best_higher,
+                            best_lower, best_steps
+                        )
+                with open(previous_path, 'rb') as checkpoint_file:
+                    self.assertEqual(
+                        checkpoint_file.read(), previous_contents
+                    )
+                self.assertTrue(os.path.isfile(legacy_path))
+
+                training.save_latest_checkpoint(
+                    model, optimizer, 1000, best_higher,
+                    best_lower, best_steps
+                )
+
+            latest_path = os.path.join(model_dir, 'model-1000')
+            self.assertTrue(os.path.isfile(latest_path))
+            self.assertFalse(os.path.exists(previous_path))
+            self.assertFalse(os.path.exists(legacy_path))
+            saved = torch.load(
+                latest_path, map_location='cpu', weights_only=False
+            )
+            self.assertEqual(saved['global_step'], 1000)
+
     def build_model_without_download(self, params):
         def build_random_model(*, weights):
             return ORIGINAL_CONVNEXT_TINY(weights=None)

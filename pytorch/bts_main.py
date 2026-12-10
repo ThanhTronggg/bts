@@ -230,13 +230,6 @@ def save_latest_checkpoint(model, optimizer, global_step,
     output_dir = checkpoint_directory()
     os.makedirs(output_dir, exist_ok=True)
 
-    for filename in os.listdir(output_dir):
-        if filename.startswith('model-') and filename[6:].isdigit():
-            os.remove(os.path.join(output_dir, filename))
-    legacy_latest_path = os.path.join(output_dir, 'model-latest')
-    if os.path.isfile(legacy_latest_path):
-        os.remove(legacy_latest_path)
-
     checkpoint = {'global_step': global_step,
                   'model': model.state_dict(),
                   'optimizer': optimizer.state_dict(),
@@ -248,6 +241,14 @@ def save_latest_checkpoint(model, optimizer, global_step,
     temporary_path = latest_path + '.tmp'
     torch.save(checkpoint, temporary_path)
     os.replace(temporary_path, latest_path)
+
+    for filename in os.listdir(output_dir):
+        if (filename.startswith('model-') and filename[6:].isdigit()
+                and filename != os.path.basename(latest_path)):
+            os.remove(os.path.join(output_dir, filename))
+    legacy_latest_path = os.path.join(output_dir, 'model-latest')
+    if os.path.isfile(legacy_latest_path):
+        os.remove(legacy_latest_path)
 
 
 def resolve_checkpoint_path(checkpoint_path):
