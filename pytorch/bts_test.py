@@ -27,6 +27,7 @@ import torch
 import torch.nn as nn
 from torch.autograd import Variable
 from bts_dataloader import *
+from bts import load_checkpoint, resolve_checkpoint_path
 from bts import load_gcg_config
 
 import errno
@@ -66,6 +67,7 @@ if sys.argv.__len__() == 2:
 else:
     args = parser.parse_args()
 
+args.checkpoint_path = resolve_checkpoint_path(args.checkpoint_path)
 model_dir = os.path.dirname(args.checkpoint_path)
 sys.path.append(model_dir)
 
@@ -87,9 +89,7 @@ def test(params):
     args.mode = 'test'
     dataloader = BtsDataLoader(args, 'test')
 
-    checkpoint = torch.load(
-        args.checkpoint_path, map_location='cpu', weights_only=False
-    )
+    checkpoint = load_checkpoint(args.checkpoint_path)
     load_gcg_config(args, checkpoint)
 
     model = BtsModel(params=args)

@@ -35,7 +35,14 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel, geometry_auxiliary_silog_loss, load_gcg_config
+from bts import (
+    BtsModel,
+    geometry_auxiliary_silog_loss,
+    load_checkpoint,
+    load_gcg_config,
+    resolve_checkpoint_path,
+    set_misc,
+)
 from bts_dataloader import *
 
 
@@ -135,7 +142,12 @@ if args.mode == 'train' and not args.checkpoint_path:
     from bts import *
 
 elif args.mode == 'train' and args.checkpoint_path:
-    model_dir = os.path.dirname(args.checkpoint_path)
+    checkpoint_path = resolve_checkpoint_path(args.checkpoint_path)
+    model_dir = (
+        checkpoint_path
+        if os.path.isdir(checkpoint_path)
+        else os.path.dirname(checkpoint_path)
+    )
     model_name = os.path.basename(model_dir)
     import sys
     sys.path.append(model_dir)
@@ -224,6 +236,12 @@ def write_gcg_diagnostics(writer, diagnostics, global_step):
         )
 
 
+def atomic_save_checkpoint(checkpoint, checkpoint_path):
+    temporary_path = checkpoint_path + '.tmp'
+    torch.save(checkpoint, temporary_path)
+    os.replace(temporary_path, checkpoint_path)
+
+
 def save_latest_checkpoint(model, optimizer, global_step,
                            best_eval_measures_higher_better,
                            best_eval_measures_lower_better, best_eval_steps):
@@ -238,9 +256,7 @@ def save_latest_checkpoint(model, optimizer, global_step,
                   'best_eval_measures_lower_better': best_eval_measures_lower_better,
                   'best_eval_steps': best_eval_steps}
     latest_path = os.path.join(output_dir, 'model-{}'.format(global_step))
-    temporary_path = latest_path + '.tmp'
-    torch.save(checkpoint, temporary_path)
-    os.replace(temporary_path, latest_path)
+    atomic_save_checkpoint(checkpoint, latest_path)
 
     for filename in os.listdir(output_dir):
         if (filename.startswith('model-') and filename[6:].isdigit()
@@ -250,22 +266,6 @@ def save_latest_checkpoint(model, optimizer, global_step,
     if os.path.isfile(legacy_latest_path):
         os.remove(legacy_latest_path)
 
-
-def resolve_checkpoint_path(checkpoint_path):
-    if not os.path.isdir(checkpoint_path):
-        return checkpoint_path
-
-    candidates = []
-    for filename in os.listdir(checkpoint_path):
-        if filename.startswith('model-') and filename[6:].isdigit():
-            candidates.append((int(filename[6:]), filename))
-    if candidates:
-        return os.path.join(checkpoint_path, max(candidates)[1])
-
-    legacy_latest_path = os.path.join(checkpoint_path, 'model-latest')
-    if os.path.isfile(legacy_latest_path):
-        return legacy_latest_path
-    return checkpoint_path
 
 def block_print():
     sys.stdout = open(os.devnull, 'w')
@@ -314,39 +314,6 @@ def normalize_result(value, vmin=None, vmax=None):
         value = value * 0.
 
     return np.expand_dims(value, 0)
-
-
-def set_misc(model):
-    if args.bn_no_track_stats:
-        print("Disabling tracking running stats in batch norm layers")
-        model.apply(bn_init_as_tf)
-
-    if args.fix_first_conv_blocks:
-        if 'resne' in args.encoder:
-            fixing_layers = ['base_model.conv1', 'base_model.layer1.0', 'base_model.layer1.1', '.bn']
-        else:
-            fixing_layers = ['conv0', 'denseblock1.denselayer1', 'denseblock1.denselayer2', 'norm']
-        print("Fixing first two conv blocks")
-    elif args.fix_first_conv_block:
-        if 'resne' in args.encoder:
-            fixing_layers = ['base_model.conv1', 'base_model.layer1.0', '.bn']
-        else:
-            fixing_layers = ['conv0', 'denseblock1.denselayer1', 'norm']
-        print("Fixing first conv block")
-    else:
-        if 'resne' in args.encoder:
-            fixing_layers = ['base_model.conv1', '.bn']
-        else:
-            fixing_layers = ['conv0', 'norm']
-        print("Fixing first conv layer")
-
-    for name, child in model.named_children():
-        if not 'encoder' in name:
-            continue
-        for name2, parameters in child.named_parameters():
-            # print(name, name2)
-            if any(x in name2 for x in fixing_layers):
-                parameters.requires_grad = False
 
 
 def online_eval(model, dataloader_eval, gpu, ngpus):
@@ -437,9 +404,7 @@ def main_worker(gpu, ngpus_per_node, args):
     checkpoint = None
     checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) if args.checkpoint_path else ''
     if checkpoint_path and os.path.isfile(checkpoint_path):
-        checkpoint = torch.load(
-            checkpoint_path, map_location='cpu', weights_only=False
-        )
+        checkpoint = load_checkpoint(checkpoint_path)
         load_gcg_config(args, checkpoint)
 
     if args.lambda_geo < 0:
@@ -460,7 +425,7 @@ def main_worker(gpu, ngpus_per_node, args):
         )
     model.train()
     model.decoder.apply(weights_init_xavier)
-    set_misc(model)
+    set_misc(model, args)
 
     num_params = sum([np.prod(p.size()) for p in model.parameters()])
     print("Total number of parameters: {}".format(num_params))
@@ -696,9 +661,6 @@ def main_worker(gpu, ngpus_per_node, args):
                         if is_best:
                             old_best_step = best_eval_steps[i]
                             old_best_name = '/model-{}-best_{}_{:.5f}'.format(old_best_step, eval_metrics[i], old_best)
-                            model_path = args.log_directory + '/' + args.model_name + old_best_name
-                            if os.path.exists(model_path):
-                                os.remove(model_path)
                             best_eval_steps[i] = global_step
                             model_save_name = '/model-{}-best_{}_{:.5f}'.format(global_step, eval_metrics[i], measure)
                             print('New best for {}. Saving model: {}'.format(eval_metrics[i], model_save_name))
@@ -710,11 +672,19 @@ def main_worker(gpu, ngpus_per_node, args):
                                           'best_eval_measures_lower_better': best_eval_measures_lower_better,
                                           'best_eval_steps': best_eval_steps
                                           }
-                            torch.save(checkpoint, args.log_directory + '/' + args.model_name + model_save_name)
+                            model_path = os.path.join(
+                                checkpoint_directory(), model_save_name[1:]
+                            )
+                            atomic_save_checkpoint(checkpoint, model_path)
+                            old_model_path = os.path.join(
+                                checkpoint_directory(), old_best_name[1:]
+                            )
+                            if os.path.exists(old_model_path):
+                                os.remove(old_model_path)
                     eval_summary_writer.flush()
                 model.train()
                 block_print()
-                set_misc(model)
+                set_misc(model, args)
                 enable_print()
 
             model_just_loaded = False

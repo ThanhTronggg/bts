@@ -40,6 +40,8 @@ class ConvNeXtTinyBtsTests(unittest.TestCase):
 
         model = torch.nn.Linear(2, 1)
         optimizer = torch.optim.Adam(model.parameters())
+        model(torch.ones(1, 2)).sum().backward()
+        optimizer.step()
         best_higher = torch.zeros(3)
         best_lower = torch.zeros(6)
         best_steps = [0] * 9
@@ -84,6 +86,21 @@ class ConvNeXtTinyBtsTests(unittest.TestCase):
                     )
                 self.assertTrue(os.path.isfile(legacy_path))
 
+                with patch.object(
+                    training.os, 'replace',
+                    side_effect=OSError('simulated atomic replace failure')
+                ):
+                    with self.assertRaises(OSError):
+                        training.save_latest_checkpoint(
+                            model, optimizer, 1000, best_higher,
+                            best_lower, best_steps
+                        )
+                with open(previous_path, 'rb') as checkpoint_file:
+                    self.assertEqual(
+                        checkpoint_file.read(), previous_contents
+                    )
+                self.assertTrue(os.path.isfile(legacy_path))
+
                 training.save_latest_checkpoint(
                     model, optimizer, 1000, best_higher,
                     best_lower, best_steps
@@ -93,10 +110,72 @@ class ConvNeXtTinyBtsTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(latest_path))
             self.assertFalse(os.path.exists(previous_path))
             self.assertFalse(os.path.exists(legacy_path))
-            saved = torch.load(
-                latest_path, map_location='cpu', weights_only=False
-            )
+            saved = bts.load_checkpoint(latest_path)
             self.assertEqual(saved['global_step'], 1000)
+            self.assertEqual(
+                training.resolve_checkpoint_path(model_dir), latest_path
+            )
+            restored_model = torch.nn.Linear(2, 1)
+            restored_optimizer = torch.optim.Adam(restored_model.parameters())
+            restored_optimizer.load_state_dict(saved['optimizer'])
+            self.assertEqual(len(restored_optimizer.state), 2)
+
+    def test_checkpoint_loader_supports_both_torch_load_signatures(self):
+        legacy_calls = []
+
+        def legacy_load(path, map_location=None):
+            legacy_calls.append((path, map_location))
+            return {'global_step': 7}
+
+        with patch.object(bts.torch, 'load', legacy_load):
+            self.assertEqual(
+                bts.load_checkpoint('legacy-checkpoint'),
+                {'global_step': 7}
+            )
+        self.assertEqual(
+            legacy_calls, [('legacy-checkpoint', 'cpu')]
+        )
+
+        modern_calls = []
+
+        def modern_load(path, map_location=None, weights_only=True):
+            modern_calls.append((path, map_location, weights_only))
+            return {'global_step': 8}
+
+        with patch.object(bts.torch, 'load', modern_load):
+            self.assertEqual(
+                bts.load_checkpoint('modern-checkpoint'),
+                {'global_step': 8}
+            )
+        self.assertEqual(
+            modern_calls, [('modern-checkpoint', 'cpu', False)]
+        )
+
+    def test_checkpoint_directory_resolution_ignores_temporary_files(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            legacy_path = os.path.join(output_dir, 'model-latest')
+            older_path = os.path.join(output_dir, 'model-500')
+            newest_path = os.path.join(output_dir, 'model-1000')
+            temporary_path = newest_path + '.tmp'
+            for path in (legacy_path, older_path, newest_path, temporary_path):
+                with open(path, 'wb') as checkpoint_file:
+                    checkpoint_file.write(b'checkpoint')
+
+            self.assertEqual(
+                bts.resolve_checkpoint_path(output_dir), newest_path
+            )
+            os.remove(newest_path)
+            self.assertEqual(
+                bts.resolve_checkpoint_path(output_dir), older_path
+            )
+            os.remove(older_path)
+            self.assertEqual(
+                bts.resolve_checkpoint_path(output_dir), legacy_path
+            )
+            os.remove(legacy_path)
+            self.assertEqual(
+                bts.resolve_checkpoint_path(output_dir), output_dir
+            )
 
     def build_model_without_download(self, params):
         def build_random_model(*, weights):
@@ -139,6 +218,139 @@ class ConvNeXtTinyBtsTests(unittest.TestCase):
                 (2, 768, 13, 17),
             ]
         )
+
+    def test_set_misc_freezes_only_the_convnext_stem_by_default(self):
+        model = self.build_model_without_download(make_params())
+        training_args = SimpleNamespace(
+            encoder='convnext_tiny_bts',
+            fix_first_conv_blocks=False,
+            fix_first_conv_block=False,
+            bn_no_track_stats=False,
+        )
+
+        bts.set_misc(model, training_args)
+
+        frozen = {
+            name for name, parameter in model.encoder.named_parameters()
+            if not parameter.requires_grad
+        }
+        self.assertIn('base_model.0.0.weight', frozen)
+        self.assertIn('base_model.0.1.weight', frozen)
+        self.assertFalse(any(name.startswith('base_model.1.') for name in frozen))
+        self.assertTrue(model.encoder.convnext_h2_adapter.weight.requires_grad)
+        self.assertTrue(model.encoder.base_model[1][0].block[0].weight.requires_grad)
+
+    def test_set_misc_convnext_explicit_block_freezing(self):
+        for flags, expected_frozen, expected_trainable in (
+            (
+                {'fix_first_conv_block': True},
+                'base_model.1.0.block.0.weight',
+                'base_model.1.1.block.0.weight',
+            ),
+            (
+                {'fix_first_conv_blocks': True},
+                'base_model.1.1.block.0.weight',
+                'base_model.1.2.block.0.weight',
+            ),
+        ):
+            model = self.build_model_without_download(make_params())
+            training_args = SimpleNamespace(
+                encoder='convnext_tiny_bts',
+                fix_first_conv_blocks=False,
+                fix_first_conv_block=False,
+                bn_no_track_stats=False,
+            )
+            for name, value in flags.items():
+                setattr(training_args, name, value)
+
+            bts.set_misc(model, training_args)
+
+            parameters = dict(model.encoder.named_parameters())
+            self.assertFalse(parameters[expected_frozen].requires_grad)
+            self.assertTrue(parameters[expected_trainable].requires_grad)
+
+    def test_set_misc_preserves_densenet_resnet_swin_and_gcg_behavior(self):
+        class BottleneckFixture(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = torch.nn.Conv2d(2, 2, 1)
+                self.bn1 = torch.nn.BatchNorm2d(2)
+
+        class EncoderFixture(torch.nn.Module):
+            def __init__(self, encoder_name):
+                super().__init__()
+                self.base_model = torch.nn.Module()
+                if encoder_name == 'densenet161_bts':
+                    self.base_model.conv0 = torch.nn.Conv2d(3, 2, 1)
+                    self.base_model.norm0 = torch.nn.BatchNorm2d(2)
+                    self.base_model.denseblock1 = torch.nn.Module()
+                    self.base_model.denseblock1.denselayer1 = torch.nn.Module()
+                    self.base_model.denseblock1.denselayer1.norm1 = (
+                        torch.nn.BatchNorm2d(2)
+                    )
+                    self.base_model.transition1 = torch.nn.Conv2d(2, 2, 1)
+                elif encoder_name == 'resnet50_bts':
+                    self.base_model.conv1 = torch.nn.Conv2d(3, 2, 1)
+                    self.base_model.bn1 = torch.nn.BatchNorm2d(2)
+                    self.base_model.layer1 = torch.nn.Sequential(
+                        BottleneckFixture()
+                    )
+                    self.base_model.layer2 = torch.nn.Sequential(
+                        BottleneckFixture()
+                    )
+                else:
+                    self.base_model.features = torch.nn.Module()
+                    self.base_model.features.norm = torch.nn.LayerNorm(2)
+                    self.base_model.features.projection = torch.nn.Linear(2, 2)
+
+        class ModelFixture(torch.nn.Module):
+            def __init__(self, encoder_name):
+                super().__init__()
+                self.encoder = EncoderFixture(encoder_name)
+                self.gcg_fusion = torch.nn.Linear(2, 2)
+
+        expected_frozen = {
+            'densenet161_bts': (
+                'base_model.conv0.weight',
+                'base_model.denseblock1.denselayer1.norm1.weight',
+            ),
+            'resnet50_bts': (
+                'base_model.conv1.weight',
+                'base_model.layer1.0.bn1.weight',
+            ),
+            'swin_tiny_bts': ('base_model.features.norm.weight',),
+        }
+
+        for encoder_name, frozen_names in expected_frozen.items():
+            model = ModelFixture(encoder_name)
+            training_args = SimpleNamespace(
+                encoder=encoder_name,
+                fix_first_conv_blocks=False,
+                fix_first_conv_block=False,
+                bn_no_track_stats=False,
+            )
+
+            bts.set_misc(model, training_args)
+
+            parameters = dict(model.encoder.named_parameters())
+            for name in frozen_names:
+                self.assertFalse(parameters[name].requires_grad)
+            if encoder_name == 'densenet161_bts':
+                self.assertTrue(
+                    parameters['base_model.transition1.weight'].requires_grad
+                )
+            elif encoder_name == 'resnet50_bts':
+                self.assertTrue(
+                    parameters['base_model.layer1.0.conv1.weight'].requires_grad
+                )
+            else:
+                self.assertTrue(
+                    parameters['base_model.features.projection.weight'].requires_grad
+                )
+            self.assertTrue(all(
+                parameter.requires_grad
+                for parameter in model.gcg_fusion.parameters()
+            ))
 
     def test_full_depth_loss_backward_and_checkpoint_round_trip(self):
         model = self.build_model_without_download(make_params())
@@ -185,7 +397,7 @@ class ConvNeXtTinyBtsTests(unittest.TestCase):
         checkpoint.seek(0)
         clone = self.build_model_without_download(make_params())
         clone.load_state_dict(
-            torch.load(checkpoint, map_location='cpu', weights_only=False)['model'],
+            bts.load_checkpoint(checkpoint)['model'],
             strict=True
         )
         clone.eval()

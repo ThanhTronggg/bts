@@ -2,7 +2,7 @@ import argparse
 
 import torch
 
-from bts import BtsModel, silog_loss, weights_init_xavier
+from bts import BtsModel, set_misc, silog_loss, weights_init_xavier
 from bts_dataloader import BtsDataLoader
 
 
@@ -33,6 +33,9 @@ def parse_args():
     parser.add_argument('--do_random_rotate', action='store_true')
     parser.add_argument('--do_kb_crop', action='store_true')
     parser.add_argument('--use_right', action='store_true')
+    parser.add_argument('--fix_first_conv_blocks', action='store_true')
+    parser.add_argument('--fix_first_conv_block', action='store_true')
+    parser.add_argument('--bn_no_track_stats', action='store_true')
     parser.add_argument('--learning_rate', type=float, default=1e-4)
     parser.add_argument('--weight_decay', type=float, default=1e-2)
     parser.add_argument('--adam_eps', type=float, default=1e-3)
@@ -80,6 +83,14 @@ def check_gradients(module, name):
     return magnitude
 
 
+def update_probe(module, name):
+    for parameter in module.parameters():
+        if (parameter.requires_grad and parameter.grad is not None
+                and parameter.grad.detach().abs().sum().item() > 0):
+            return parameter, parameter.detach().clone()
+    raise RuntimeError('{} has no parameter with a non-zero gradient'.format(name))
+
+
 def main():
     args = parse_args()
     if args.encoder != 'convnext_tiny_bts' or args.dataset != 'nyu':
@@ -111,9 +122,23 @@ def main():
                 tuple(image.shape[1:]), expected_image_shape
             )
         )
+    expected_depth_shape = (
+        image.shape[0], 1, args.input_height, args.input_width
+    )
+    if tuple(depth_gt.shape) != expected_depth_shape:
+        raise RuntimeError(
+            'Data loader produced depth shape {}; expected {}'.format(
+                tuple(depth_gt.shape), expected_depth_shape
+            )
+        )
+    if not torch.isfinite(focal).all().item() or (focal <= 0).any().item():
+        raise RuntimeError('The NYU batch contains invalid focal lengths')
+    if not torch.isfinite(depth_gt).all().item():
+        raise RuntimeError('The NYU batch contains non-finite depth values')
 
     model = BtsModel(args)
     model.decoder.apply(weights_init_xavier)
+    set_misc(model, args)
     model.to(device)
     model.train()
 
@@ -140,6 +165,8 @@ def main():
                 tuple(depth_est.shape), tuple(depth_gt.shape)
             )
         )
+    if not torch.isfinite(depth_est).all().item():
+        raise RuntimeError('BTS produced non-finite depth predictions')
     valid_mask = depth_gt > 0.1
     if not valid_mask.any().item():
         raise ValueError('The NYU batch contains no valid depth pixels')
@@ -153,15 +180,17 @@ def main():
 
     encoder_gradient = check_gradients(model.encoder, 'ConvNeXt encoder')
     decoder_gradient = check_gradients(model.decoder, 'BTS decoder')
-    probe = next(
-        parameter for parameter in model.encoder.parameters()
-        if parameter.grad is not None
-        and parameter.grad.detach().abs().sum().item() > 0
+    encoder_probe, encoder_before = update_probe(
+        model.encoder, 'ConvNeXt encoder'
     )
-    parameter_before = probe.detach().clone()
+    decoder_probe, decoder_before = update_probe(
+        model.decoder, 'BTS decoder'
+    )
     optimizer.step()
-    if torch.equal(parameter_before, probe.detach()):
+    if torch.equal(encoder_before, encoder_probe.detach()):
         raise RuntimeError('Adam did not update the encoder parameter')
+    if torch.equal(decoder_before, decoder_probe.detach()):
+        raise RuntimeError('Adam did not update the decoder parameter')
 
     print('Smoke test passed on {}.'.format(device))
     print('Batch image shape: {}'.format(tuple(image.shape)))
@@ -169,7 +198,7 @@ def main():
     print('BTS SILog loss: {:.6f}'.format(loss.item()))
     print('Encoder gradient L1 sum: {:.6f}'.format(encoder_gradient))
     print('Decoder gradient L1 sum: {:.6f}'.format(decoder_gradient))
-    print('Adam updated the encoder; no checkpoint was written.')
+    print('Adam updated encoder and decoder; no checkpoint was written.')
 
 
 if __name__ == '__main__':

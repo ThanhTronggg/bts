@@ -14,6 +14,9 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>
 
+import inspect
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as torch_nn_func
@@ -36,6 +39,76 @@ def weights_init_xavier(m):
         torch.nn.init.xavier_uniform_(m.weight)
         if m.bias is not None:
             torch.nn.init.zeros_(m.bias)
+
+
+def load_checkpoint(checkpoint_path, map_location='cpu'):
+    load_kwargs = {'map_location': map_location}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        load_kwargs['weights_only'] = False
+    return torch.load(checkpoint_path, **load_kwargs)
+
+
+def resolve_checkpoint_path(checkpoint_path):
+    if not os.path.isdir(checkpoint_path):
+        return checkpoint_path
+
+    candidates = []
+    for filename in os.listdir(checkpoint_path):
+        if filename.startswith('model-') and filename[6:].isdigit():
+            candidates.append((int(filename[6:]), filename))
+    if candidates:
+        return os.path.join(checkpoint_path, max(candidates)[1])
+
+    legacy_latest_path = os.path.join(checkpoint_path, 'model-latest')
+    if os.path.isfile(legacy_latest_path):
+        return legacy_latest_path
+    return checkpoint_path
+
+
+def set_misc(model, params):
+    if params.bn_no_track_stats:
+        print("Disabling tracking running stats in batch norm layers")
+        model.apply(bn_init_as_tf)
+
+    if params.fix_first_conv_blocks:
+        if 'resne' in params.encoder:
+            fixing_layers = [
+                'base_model.conv1', 'base_model.layer1.0',
+                'base_model.layer1.1', '.bn'
+            ]
+        elif params.encoder == 'convnext_tiny_bts':
+            fixing_layers = [
+                'base_model.0', 'base_model.1.0', 'base_model.1.1'
+            ]
+        else:
+            fixing_layers = [
+                'conv0', 'denseblock1.denselayer1',
+                'denseblock1.denselayer2', 'norm'
+            ]
+        print("Fixing first two conv blocks")
+    elif params.fix_first_conv_block:
+        if 'resne' in params.encoder:
+            fixing_layers = ['base_model.conv1', 'base_model.layer1.0', '.bn']
+        elif params.encoder == 'convnext_tiny_bts':
+            fixing_layers = ['base_model.0', 'base_model.1.0']
+        else:
+            fixing_layers = ['conv0', 'denseblock1.denselayer1', 'norm']
+        print("Fixing first conv block")
+    else:
+        if 'resne' in params.encoder:
+            fixing_layers = ['base_model.conv1', '.bn']
+        elif params.encoder == 'convnext_tiny_bts':
+            fixing_layers = ['base_model.0']
+        else:
+            fixing_layers = ['conv0', 'norm']
+        print("Fixing first conv layer")
+
+    for name, child in model.named_children():
+        if 'encoder' not in name:
+            continue
+        for name2, parameter in child.named_parameters():
+            if any(layer in name2 for layer in fixing_layers):
+                parameter.requires_grad = False
             
 
 class silog_loss(nn.Module):
