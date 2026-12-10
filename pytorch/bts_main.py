@@ -53,7 +53,8 @@ parser.add_argument('--mode',                      type=str,   help='train or te
 parser.add_argument('--model_name',                type=str,   help='model name', default='bts_eigen_v2')
 parser.add_argument('--encoder',                   type=str,   help='type of encoder, densenet121_bts, densenet161_bts, '
                                                                     'resnet101_bts, resnet50_bts, resnext50_bts, '
-                                                                    'resnext101_bts, efficientnet_b0_bts or swin_tiny_bts',
+                                                                    'resnext101_bts, efficientnet_b0_bts, swin_tiny_bts '
+                                                                    'or convnext_tiny_bts',
                                                                default='densenet161_bts')
 # Dataset
 parser.add_argument('--dataset',                   type=str,   help='dataset to train on, kitti or nyu', default='nyu')
@@ -78,6 +79,8 @@ parser.add_argument('--weight_decay',              type=float, help='weight deca
 parser.add_argument('--bts_size',                  type=int,   help='initial num_filters in bts', default=512)
 parser.add_argument('--retrain',                               help='if used with checkpoint_path, will restart training from step zero', action='store_true')
 parser.add_argument('--adam_eps',                  type=float, help='epsilon in Adam optimizer', default=1e-6)
+parser.add_argument('--optimizer',                 type=str, choices=('adam', 'adamw'),
+                                                    default='adamw')
 parser.add_argument('--batch_size',                type=int,   help='batch size', default=4)
 parser.add_argument('--num_epochs',                type=int,   help='number of epochs', default=50)
 parser.add_argument('--learning_rate',             type=float, help='initial learning rate', default=1e-4)
@@ -490,13 +493,19 @@ def main_worker(gpu, ngpus_per_node, args):
     # Training parameters
     optimizer_groups = [
         {'params': model.module.encoder.parameters(), 'weight_decay': args.weight_decay},
-        {'params': model.module.decoder.parameters(), 'weight_decay': 0},
+        {'params': model.module.decoder.parameters(),
+         'weight_decay': args.weight_decay if args.optimizer == 'adam' else 0},
     ]
     if getattr(model.module, 'gcg_fusion', None) is not None:
         optimizer_groups.append({
             'params': model.module.gcg_fusion.parameters(), 'weight_decay': 0
         })
-    optimizer = torch.optim.AdamW(
+    optimizer_class = (
+        torch.optim.Adam
+        if args.optimizer == 'adam'
+        else torch.optim.AdamW
+    )
+    optimizer = optimizer_class(
         optimizer_groups, lr=args.learning_rate, eps=args.adam_eps
     )
 

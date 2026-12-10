@@ -168,10 +168,16 @@ class local_planar_guidance(nn.Module):
         n3 = plane_eq_expanded[:, 2, :, :]
         n4 = plane_eq_expanded[:, 3, :, :]
         
-        u = self.u.repeat(plane_eq.size(0), plane_eq.size(2) * int(self.upratio), plane_eq.size(3)).cuda()
+        u = self.u.to(device=plane_eq.device, dtype=plane_eq.dtype).repeat(
+            plane_eq.size(0), plane_eq.size(2) * int(self.upratio),
+            plane_eq.size(3)
+        )
         u = (u - (self.upratio - 1) * 0.5) / self.upratio
         
-        v = self.v.repeat(plane_eq.size(0), plane_eq.size(2), plane_eq.size(3) * int(self.upratio)).cuda()
+        v = self.v.to(device=plane_eq.device, dtype=plane_eq.dtype).repeat(
+            plane_eq.size(0), plane_eq.size(2),
+            plane_eq.size(3) * int(self.upratio)
+        )
         v = (v - (self.upratio - 1) * 0.5) / self.upratio
 
         return n4 / (n1 * u + n2 * v + n3)
@@ -335,6 +341,15 @@ class encoder(nn.Module):
             self.swin_features = self.base_model.features
             self.swin_h2_adapter = nn.ConvTranspose2d(96, 48, kernel_size=2, stride=2)
             self.feat_out_channels = [48, 96, 192, 384, 768]
+        elif params.encoder == 'convnext_tiny_bts':
+            self.base_model = models.convnext_tiny(
+                weights=models.ConvNeXt_Tiny_Weights.IMAGENET1K_V1
+            ).features
+            self.convnext_h2_adapter = nn.ConvTranspose2d(
+                96, 48, kernel_size=2, stride=2
+            )
+            self.convnext_stage_channels = (96, 192, 384, 768)
+            self.feat_out_channels = [48, 96, 192, 384, 768]
         else:
             raise ValueError('Not supported encoder: {}'.format(params.encoder))
 
@@ -358,9 +373,48 @@ class encoder(nn.Module):
         stage2 = self.swin_h2_adapter(stage4)
         return [stage2, stage4, stage8, stage16, stage32]
 
+    def _forward_convnext(self, x):
+        stage_features = {}
+        feature = x
+        for module in self.base_model:
+            feature = module(feature)
+            channels = feature.shape[1]
+            if channels in self.convnext_stage_channels:
+                stage_features[channels] = feature
+
+        missing_stages = [
+            channels for channels in self.convnext_stage_channels
+            if channels not in stage_features
+        ]
+        if missing_stages:
+            raise RuntimeError(
+                'ConvNeXt-Tiny feature stages were not found for channels '
+                '{}'.format(missing_stages)
+            )
+
+        input_height, input_width = x.shape[-2:]
+        stages = [
+            stage_features[channels]
+            for channels in self.convnext_stage_channels
+        ]
+        for stage, stride in zip(stages, (4, 8, 16, 32)):
+            expected_size = (input_height // stride, input_width // stride)
+            if stage.shape[-2:] != expected_size:
+                raise RuntimeError(
+                    'ConvNeXt-Tiny stride {} feature has spatial shape {}; '
+                    'expected {}'.format(
+                        stride, tuple(stage.shape[-2:]), expected_size
+                    )
+                )
+
+        stage2 = self.convnext_h2_adapter(stages[0])
+        return [stage2] + stages
+
     def forward(self, x):
         if self.params.encoder == 'swin_tiny_bts':
             return self._forward_swin(x)
+        if self.params.encoder == 'convnext_tiny_bts':
+            return self._forward_convnext(x)
         feature = x
         skip_feat = []
         i = 1

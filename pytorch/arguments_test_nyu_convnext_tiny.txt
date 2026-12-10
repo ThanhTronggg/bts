@@ -1,0 +1,10 @@
+--encoder convnext_tiny_bts
+--data_path ../dataset/nyu_depth_v2/official_splits/test/
+--dataset nyu
+--filenames_file ../train_test_inputs/nyudepthv2_official_test_files_with_gt.txt
+--model_name bts_nyu_v2_convnext_tiny
+--input_height 416
+--input_width 544
+--max_depth 10
+--min_depth_eval 1e-3
+--max_depth_eval 10
