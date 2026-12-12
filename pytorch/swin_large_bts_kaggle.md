@@ -51,6 +51,28 @@ environment; monitor the first Kaggle step. If batch 2 per GPU still OOMs,
 stop and adjust both experiment configs consistently rather than silently
 changing only one protocol.
 
+## Legacy normalization freezing
+
+The shared BTS `set_misc()` defaults to matching encoder parameter names
+against `conv0` and the substring `norm`. For both Swin encoders, `conv0`
+matches nothing, while `norm` freezes every LayerNorm weight and bias. This
+is inherited from the existing Swin-Tiny/BTS behavior; the selector was
+originally expressed for the legacy convolutional encoders, not as an
+explicit Swin-specific freeze policy. The Swin-Large configs do not set either
+`--fix_first_conv_block(s)` flag, so the default selector applies.
+
+With timm 1.0.15, Swin-Large freezes 106 parameter tensors (86,400 scalars):
+`patch_embed.norm.{weight,bias}`; every
+`layers.{0..3}.blocks.<block>.norm{1,2}.{weight,bias}` (depths 2, 2, 18, 2);
+`layers.{1..3}.downsample.norm.{weight,bias}`; and final
+`norm.{weight,bias}`. The existing TorchVision Swin-Tiny freezes 56 tensors
+(24,576 scalars): both norms in every block under `features.1`, `.3`, `.5`,
+and `.7`; downsample norms at `features.2`, `.4`, `.6`; and final `norm`.
+This review leaves the shared behavior unchanged to preserve Swin-Tiny
+consistency and the established fine-tuning protocol. Other Swin attention,
+MLP, patch embedding, adapter, and BTS decoder parameters remain trainable
+unless separately selected by existing code.
+
 ## ImageNet-22K checkpoint
 
 The required checkpoint is the official Microsoft
@@ -98,31 +120,29 @@ print(torch.cuda.get_device_name(0), torch.cuda.get_device_name(1))
 PY
 ```
 
-Verify the real ImageNet-22K checkpoint before either long run (the training
-entry point performs the same strict load automatically):
+## Kaggle preflight (run separately in each notebook)
+
+The preflight loads the official ImageNet-22K weights, initializes a two-rank
+NCCL DDP process using the selected config's rendezvous URL, applies the
+training initialization/freezing setup, then performs one synthetic
+416x544/local-batch-2 AMP forward, SILog backward, and in-memory AdamW step.
+It prints encoder/guidance/output shapes and peak allocated/reserved GPU
+memory. It does not instantiate the dataset, start the training loop, or write
+training checkpoints. If the checkpoint is not mounted, the standard Torch
+Hub cache may download it.
 
 ```bash
-python - <<'PY'
-import os
-import timm
-from bts import (
-    SWIN_LARGE_22K_MODEL,
-    cache_swin_large_22k_checkpoint,
-    load_swin_large_22k_weights,
-)
-
-checkpoint = cache_swin_large_22k_checkpoint(
-    os.environ.get('SWIN_LARGE_CHECKPOINT', '')
-)
-model = timm.create_model(
-    SWIN_LARGE_22K_MODEL, pretrained=False, num_classes=0,
-    img_size=(416, 544), strict_img_size=False,
-)
-report = load_swin_large_22k_weights(model, checkpoint)
-assert report['loaded_tensors'] > 0 and not report['missing_keys']
-print(report)
-PY
+python swin_large_preflight.py arguments_train_nyu_official_swin_large_lpg.txt
+# In the separate ASPP notebook:
+python swin_large_preflight.py arguments_train_nyu_official_swin_large_aspp.txt
 ```
+
+For both commands, expect `Preflight passed`, loaded tensors with no missing
+keys, five encoder feature shapes, three guidance plane/depth shapes, finite
+AMP SILog, and memory measurements. A nonzero exit indicates the experiment
+has not passed preflight; do not start its training run. The two configs use
+different DDP ports (29571/29572), so they also remain isolated if both
+preflights are run on the same host.
 
 No dataset symlink is needed; both configs use the requested read-only Kaggle
 mount directly. The training entry point creates model, checkpoint, and

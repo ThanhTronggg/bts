@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 import bts
+import swin_large_preflight
 
 try:
     import timm
@@ -107,6 +108,196 @@ def cpu_lpg_forward(_module, plane_eq, _focal):
 
 @unittest.skipIf(timm is None, 'Swin-Large support requires timm')
 class SwinLargeBtsTests(unittest.TestCase):
+    def test_preflight_accepts_both_isolated_training_configs(self):
+        config_directory = Path(__file__).parent
+        expected = {
+            'lpg': 'bts_nyu_v2_swin_large_lpg',
+            'aspp': 'bts_nyu_v2_swin_large_aspp',
+        }
+        for variant, model_name in expected.items():
+            with self.subTest(variant=variant):
+                config_path = config_directory / (
+                    'arguments_train_nyu_official_swin_large_{}.txt'.format(
+                        variant
+                    )
+                )
+                options, flags = swin_large_preflight.read_config(config_path)
+                self.assertEqual(options['--model_name'], model_name)
+                self.assertEqual(options['--guidance_type'], variant)
+                self.assertEqual(options['--batch_size'], '4')
+                self.assertEqual(options['--dist_url'].split(':')[-1],
+                                 '29571' if variant == 'lpg' else '29572')
+                self.assertIn('--amp', flags)
+                self.assertIn('--multiprocessing_distributed', flags)
+
+    def test_ddp_batch_size_and_optimizer_include_all_trainable_parameters(self):
+        with patch.object(sys, 'argv', [
+            'bts_main.py', '--data_path', '.', '--gt_path', '.',
+            '--filenames_file', 'unused.txt',
+        ]):
+            training = importlib.import_module('bts_main')
+
+        self.assertEqual(training.local_batch_size(4, 2), 2)
+        with self.assertRaisesRegex(ValueError, 'divisible'):
+            training.local_batch_size(5, 2)
+
+        optimizer_args = SimpleNamespace(
+            weight_decay=1e-2, learning_rate=1e-4, adam_eps=1e-3
+        )
+        training_args = SimpleNamespace(
+            bn_no_track_stats=False,
+            fix_first_conv_blocks=False,
+            fix_first_conv_block=False,
+            encoder='swin_large_bts',
+        )
+        for guidance_type in ('lpg', 'aspp'):
+            with self.subTest(guidance_type=guidance_type):
+                model = build_model(
+                    make_params(guidance_type=guidance_type)
+                )
+                with patch.object(training, 'args', training_args):
+                    training.set_misc(model)
+                wrapped = nn.DataParallel(model)
+                optimizer = training.build_optimizer(
+                    wrapped, optimizer_args
+                )
+                optimized_ids = {
+                    id(parameter)
+                    for group in optimizer.param_groups
+                    for parameter in group['params']
+                }
+                trainable_ids = {
+                    id(parameter)
+                    for parameter in model.parameters()
+                    if parameter.requires_grad
+                }
+                self.assertTrue(trainable_ids.issubset(optimized_ids))
+                self.assertTrue(all(
+                    not parameter.requires_grad
+                    for group in optimizer.param_groups
+                    for parameter in group['params']
+                    if id(parameter) not in trainable_ids
+                ))
+                if guidance_type == 'aspp':
+                    aspp_ids = {
+                        id(parameter)
+                        for parameter in model.decoder.aspp_guidance.parameters()
+                        if parameter.requires_grad
+                    }
+                    self.assertTrue(aspp_ids.issubset(optimized_ids))
+
+    def test_full_resolution_batch_two_forward_backward_both_variants(self):
+        image = torch.randn(2, 3, 416, 544)
+        focal = torch.tensor([518.8579, 518.8579])
+        expected_features = [
+            (48, 208, 272),
+            (192, 104, 136),
+            (384, 52, 68),
+            (768, 26, 34),
+            (1536, 13, 17),
+        ]
+        guidance_calls = []
+        feature_calls = []
+
+        for guidance_type in ('lpg', 'aspp'):
+            with self.subTest(guidance_type=guidance_type):
+                model = build_model(
+                    make_params(
+                        guidance_type=guidance_type, bts_size=512
+                    )
+                )
+                feature_hook = model.encoder.register_forward_hook(
+                    lambda _module, _inputs, output:
+                    feature_calls.append(
+                        [tuple(feature.shape[1:]) for feature in output]
+                    )
+                )
+                hooks = []
+                if guidance_type == 'aspp':
+                    hooks = [
+                        module.register_forward_hook(
+                            lambda _module, inputs, output, index=index:
+                            guidance_calls.append((
+                                index, tuple(inputs[0].shape),
+                                tuple(output.shape)
+                            ))
+                        )
+                        for index, module in enumerate(
+                            model.decoder.aspp_guidance
+                        )
+                    ]
+                else:
+                    def observe_lpg(module, plane_eq, _focal):
+                        output = cpu_lpg_forward(module, plane_eq, _focal)
+                        guidance_calls.append((
+                            int(module.upratio), tuple(plane_eq.shape),
+                            tuple(output.shape)
+                        ))
+                        return output
+
+                with patch.object(
+                    bts.local_planar_guidance,
+                    'forward',
+                    observe_lpg if guidance_type == 'lpg'
+                    else bts.local_planar_guidance.forward,
+                ):
+                    outputs = model(image, focal)
+                feature_hook.remove()
+                for hook in hooks:
+                    hook.remove()
+
+                self.assertEqual(feature_calls[-1], expected_features)
+                self.assertEqual(
+                    [tuple(output.shape) for output in outputs[:3]],
+                    [(2, 1, 416, 544)] * 3
+                )
+                self.assertEqual(tuple(outputs[-1].shape), (2, 1, 416, 544))
+                self.assertTrue(all(
+                    torch.isfinite(output).all() for output in outputs
+                ))
+                if guidance_type == 'aspp':
+                    self.assertEqual(
+                        guidance_calls[-3:],
+                        [
+                            (0, (2, 4, 52, 68), (2, 1, 416, 544)),
+                            (1, (2, 4, 104, 136), (2, 1, 416, 544)),
+                            (2, (2, 4, 208, 272), (2, 1, 416, 544)),
+                        ]
+                    )
+                else:
+                    self.assertEqual(
+                        [call[0] for call in guidance_calls[-3:]],
+                        [8, 4, 2]
+                    )
+                    self.assertEqual(
+                        [call[1][1:] for call in guidance_calls[-3:]],
+                        [(4, 52, 68), (4, 104, 136), (4, 208, 272)]
+                    )
+                    self.assertEqual(
+                        [call[2] for call in guidance_calls[-3:]],
+                        [(2, 416, 544)] * 3
+                    )
+
+                outputs[-1].mean().backward()
+                for module in (model.encoder, model.decoder):
+                    self.assertTrue(any(
+                        parameter.grad is not None
+                        and torch.isfinite(parameter.grad).all()
+                        and parameter.grad.abs().sum().item() > 0
+                        for parameter in module.parameters()
+                    ))
+                if guidance_type == 'aspp':
+                    self.assertTrue(all(
+                        any(
+                            parameter.grad is not None
+                            and torch.isfinite(parameter.grad).all()
+                            and parameter.grad.abs().sum().item() > 0
+                            for parameter in guidance.parameters()
+                        )
+                        for guidance in model.decoder.aspp_guidance
+                    ))
+                del model, outputs
+
     def test_training_configs_share_protocol_and_isolate_outputs(self):
         config_directory = Path(__file__).parent
         configurations = []
@@ -153,6 +344,10 @@ class SwinLargeBtsTests(unittest.TestCase):
         )
         self.assertNotEqual(
             lpg[1]['--log_directory'], aspp[1]['--log_directory']
+        )
+        self.assertNotEqual(
+            lpg[1]['--eval_summary_directory'],
+            aspp[1]['--eval_summary_directory']
         )
         self.assertNotEqual(
             lpg[1]['--dist_url'], aspp[1]['--dist_url']
@@ -332,22 +527,50 @@ class SwinLargeBtsTests(unittest.TestCase):
                 for parameter in module.parameters()
             ))
 
-    def test_aspp_checkpoint_save_resume_round_trip(self):
-        model = build_model(make_params(guidance_type='aspp')).eval()
-        image = torch.randn(1, 3, 64, 96)
-        focal = torch.tensor([518.8579])
-        with torch.no_grad():
-            expected = model(image, focal)[-1]
+    def test_checkpoint_model_state_round_trip_for_both_guidance_modes(self):
+        for guidance_type in ('lpg', 'aspp'):
+            with self.subTest(guidance_type=guidance_type):
+                model = build_model(
+                    make_params(guidance_type=guidance_type)
+                ).eval()
+                image = torch.randn(1, 3, 64, 96)
+                focal = torch.tensor([518.8579])
+                with torch.no_grad():
+                    if guidance_type == 'lpg':
+                        with patch.object(
+                            bts.local_planar_guidance,
+                            'forward',
+                            cpu_lpg_forward,
+                        ):
+                            expected = model(image, focal)[-1]
+                    else:
+                        expected = model(image, focal)[-1]
 
-        stream = BytesIO()
-        torch.save({'model': model.state_dict(), 'global_step': 12}, stream)
-        stream.seek(0)
-        checkpoint = torch.load(stream, map_location='cpu', weights_only=False)
-        clone = build_model(make_params(guidance_type='aspp')).eval()
-        clone.load_state_dict(checkpoint['model'], strict=True)
-        with torch.no_grad():
-            actual = clone(image, focal)[-1]
-        torch.testing.assert_close(actual, expected)
+                stream = BytesIO()
+                torch.save({
+                    'model': model.state_dict(),
+                    'global_step': 12,
+                }, stream)
+                stream.seek(0)
+                checkpoint = torch.load(
+                    stream, map_location='cpu', weights_only=False
+                )
+                clone = build_model(
+                    make_params(guidance_type=guidance_type)
+                ).eval()
+                clone.load_state_dict(checkpoint['model'], strict=True)
+                with torch.no_grad():
+                    if guidance_type == 'lpg':
+                        with patch.object(
+                            bts.local_planar_guidance,
+                            'forward',
+                            cpu_lpg_forward,
+                        ):
+                            actual = clone(image, focal)[-1]
+                    else:
+                        actual = clone(image, focal)[-1]
+                torch.testing.assert_close(actual, expected)
+                self.assertEqual(checkpoint['global_step'], 12)
 
     def test_checkpoint_helpers_keep_previous_step_until_atomic_save(self):
         with patch.object(sys, 'argv', [
@@ -409,6 +632,88 @@ class SwinLargeBtsTests(unittest.TestCase):
             saved = bts.load_bts_checkpoint(latest_path)
             self.assertEqual(saved['global_step'], 1000)
             self.assertEqual(saved['gcg_config']['guidance_type'], 'aspp')
+
+    def test_training_checkpoint_save_resume_for_both_guidance_modes(self):
+        with patch.object(sys, 'argv', [
+            'bts_main.py', '--data_path', '.', '--gt_path', '.',
+            '--filenames_file', 'unused.txt',
+        ]):
+            training = importlib.import_module('bts_main')
+
+        for guidance_type in ('lpg', 'aspp'):
+            with self.subTest(guidance_type=guidance_type):
+                model = nn.DataParallel(build_model(
+                    make_params(guidance_type=guidance_type)
+                ))
+                checkpoint_args = SimpleNamespace(
+                    log_directory='',
+                    model_name='bts_swin_large_{}'.format(guidance_type),
+                    weight_decay=1e-2,
+                    learning_rate=1e-4,
+                    adam_eps=1e-3,
+                    use_gcg_fusion=False,
+                    gcg_channels=128,
+                    gcg_gate_type='spatial',
+                    gcg_beta=4.0,
+                    gcg_ablation='consistency',
+                    use_geometry_aux_loss=False,
+                    lambda_geo=0.1,
+                    guidance_type=guidance_type,
+                    swin_large_checkpoint='',
+                )
+                optimizer = training.build_optimizer(model, checkpoint_args)
+                parameter = next(
+                    parameter for parameter in model.parameters()
+                    if parameter.requires_grad
+                )
+                parameter.grad = torch.ones_like(parameter)
+                optimizer.step()
+
+                with tempfile.TemporaryDirectory() as output_dir:
+                    checkpoint_args.log_directory = output_dir
+                    with patch.object(training, 'args', checkpoint_args):
+                        training.save_latest_checkpoint(
+                            model, optimizer, 500, torch.zeros(3),
+                            torch.ones(6), [0] * 9
+                        )
+                    model_directory = os.path.join(
+                        output_dir, checkpoint_args.model_name
+                    )
+                    checkpoint_path = os.path.join(
+                        model_directory, 'model-500'
+                    )
+                    self.assertEqual(
+                        training.resolve_checkpoint_path(model_directory),
+                        checkpoint_path
+                    )
+
+                    checkpoint = bts.load_bts_checkpoint(checkpoint_path)
+                    clone = nn.DataParallel(build_model(
+                        make_params(guidance_type=guidance_type)
+                    ))
+                    clone.load_state_dict(checkpoint['model'], strict=True)
+                    resumed_optimizer = training.build_optimizer(
+                        clone, checkpoint_args
+                    )
+                    resumed_optimizer.load_state_dict(
+                        checkpoint['optimizer']
+                    )
+                    self.assertEqual(checkpoint['global_step'], 500)
+                    self.assertEqual(
+                        checkpoint['gcg_config']['guidance_type'],
+                        guidance_type
+                    )
+                    self.assertEqual(
+                        len(resumed_optimizer.state), len(optimizer.state)
+                    )
+                    restored_parameter = next(
+                        parameter for parameter in clone.parameters()
+                        if parameter.requires_grad
+                    )
+                    torch.testing.assert_close(
+                        resumed_optimizer.state[restored_parameter]['exp_avg'],
+                        optimizer.state[parameter]['exp_avg']
+                    )
 
 
 if __name__ == '__main__':

@@ -194,6 +194,38 @@ def checkpoint_directory():
     return os.path.join(args.log_directory, args.model_name)
 
 
+def local_batch_size(global_batch_size, world_size):
+    if global_batch_size <= 0 or world_size <= 0:
+        raise ValueError('Batch size and world size must be positive')
+    if global_batch_size % world_size:
+        raise ValueError(
+            'Global batch size {} must be divisible by world size {}'.format(
+                global_batch_size, world_size
+            )
+        )
+    return global_batch_size // world_size
+
+
+def build_optimizer(model, optimizer_args):
+    model = model.module if hasattr(model, 'module') else model
+    optimizer_groups = [
+        {
+            'params': model.encoder.parameters(),
+            'weight_decay': optimizer_args.weight_decay,
+        },
+        {'params': model.decoder.parameters(), 'weight_decay': 0},
+    ]
+    if getattr(model, 'gcg_fusion', None) is not None:
+        optimizer_groups.append({
+            'params': model.gcg_fusion.parameters(), 'weight_decay': 0
+        })
+    return torch.optim.AdamW(
+        optimizer_groups,
+        lr=optimizer_args.learning_rate,
+        eps=optimizer_args.adam_eps,
+    )
+
+
 def gcg_checkpoint_config():
     names = (
         'use_gcg_fusion', 'gcg_channels', 'gcg_gate_type', 'gcg_beta',
@@ -502,7 +534,9 @@ def main_worker(gpu, ngpus_per_node, args):
         if args.gpu is not None:
             torch.cuda.set_device(args.gpu)
             model.cuda(args.gpu)
-            args.batch_size = int(args.batch_size / ngpus_per_node)
+            args.batch_size = local_batch_size(
+                args.batch_size, ngpus_per_node
+            )
             model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
         else:
             model.cuda()
@@ -522,17 +556,7 @@ def main_worker(gpu, ngpus_per_node, args):
     best_eval_steps = np.zeros(9, dtype=np.int32)
 
     # Training parameters
-    optimizer_groups = [
-        {'params': model.module.encoder.parameters(), 'weight_decay': args.weight_decay},
-        {'params': model.module.decoder.parameters(), 'weight_decay': 0},
-    ]
-    if getattr(model.module, 'gcg_fusion', None) is not None:
-        optimizer_groups.append({
-            'params': model.module.gcg_fusion.parameters(), 'weight_decay': 0
-        })
-    optimizer = torch.optim.AdamW(
-        optimizer_groups, lr=args.learning_rate, eps=args.adam_eps
-    )
+    optimizer = build_optimizer(model, args)
     if args.amp and not torch.cuda.is_available():
         raise RuntimeError('--amp requires CUDA')
     scaler = torch.cuda.amp.GradScaler(enabled=args.amp)
