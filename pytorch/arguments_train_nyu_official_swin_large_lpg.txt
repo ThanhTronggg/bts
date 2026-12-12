@@ -1,0 +1,35 @@
+--mode train
+--model_name bts_nyu_v2_swin_large_lpg
+--encoder swin_large_bts
+--guidance_type lpg
+--dataset nyu
+--data_path /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/train/
+--gt_path /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/train/
+--filenames_file ../train_test_inputs/nyudepthv2_official_train_files_with_gt.txt
+--batch_size 4
+--num_epochs 500
+--learning_rate 1e-4
+--weight_decay 1e-2
+--adam_eps 1e-3
+--num_threads 2
+--input_height 416
+--input_width 544
+--max_depth 10
+--bts_size 512
+--do_random_rotate
+--degree 2.5
+--amp
+--save_freq 500
+--log_freq 100
+--log_directory /kaggle/working/bts_swin_large_lpg/models/
+--multiprocessing_distributed
+--dist_url tcp://127.0.0.1:29571
+--do_online_eval
+--eval_freq 500
+--data_path_eval /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/test/
+--gt_path_eval /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/test/
+--filenames_file_eval ../train_test_inputs/nyudepthv2_official_test_files_with_gt.txt
+--min_depth_eval 1e-3
+--max_depth_eval 10
+--eval_summary_directory /kaggle/working/bts_swin_large_lpg/tensorboard/
+--eigen_crop

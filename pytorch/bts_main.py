@@ -19,6 +19,7 @@ import argparse
 import datetime
 import sys
 import os
+import shutil
 
 import torch
 import torch.nn as nn
@@ -35,7 +36,13 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel, geometry_auxiliary_silog_loss, load_gcg_config
+from bts import (
+    BtsModel,
+    cache_swin_large_22k_checkpoint,
+    geometry_auxiliary_silog_loss,
+    load_bts_checkpoint,
+    load_gcg_config,
+)
 from bts_dataloader import *
 
 
@@ -53,8 +60,15 @@ parser.add_argument('--mode',                      type=str,   help='train or te
 parser.add_argument('--model_name',                type=str,   help='model name', default='bts_eigen_v2')
 parser.add_argument('--encoder',                   type=str,   help='type of encoder, densenet121_bts, densenet161_bts, '
                                                                     'resnet101_bts, resnet50_bts, resnext50_bts, '
-                                                                    'resnext101_bts, efficientnet_b0_bts or swin_tiny_bts',
+                                                                    'resnext101_bts, efficientnet_b0_bts, swin_tiny_bts, '
+                                                                    'or swin_large_bts',
                                                                default='densenet161_bts')
+parser.add_argument('--guidance_type', type=str, choices=('lpg', 'aspp'),
+                    default='lpg')
+parser.add_argument(
+    '--swin_large_checkpoint', type=str,
+    default=os.environ.get('SWIN_LARGE_CHECKPOINT', ''),
+                    help='Optional local official ImageNet-22K Swin-Large checkpoint')
 # Dataset
 parser.add_argument('--dataset',                   type=str,   help='dataset to train on, kitti or nyu', default='nyu')
 parser.add_argument('--data_path',                 type=str,   help='path to the data', required=True)
@@ -74,6 +88,8 @@ parser.add_argument('--save_freq',                 type=int,   help='Checkpoint 
 parser.add_argument('--fix_first_conv_blocks',                 help='if set, will fix the first two conv blocks', action='store_true')
 parser.add_argument('--fix_first_conv_block',                  help='if set, will fix the first conv block', action='store_true')
 parser.add_argument('--bn_no_track_stats',                     help='if set, will not track running stats in batch norm layers', action='store_true')
+parser.add_argument('--amp', help='Enable CUDA automatic mixed precision',
+                    action='store_true')
 parser.add_argument('--weight_decay',              type=float, help='weight decay factor for optimization', default=1e-2)
 parser.add_argument('--bts_size',                  type=int,   help='initial num_filters in bts', default=512)
 parser.add_argument('--retrain',                               help='if used with checkpoint_path, will restart training from step zero', action='store_true')
@@ -122,9 +138,10 @@ parser.add_argument('--eval_freq',                 type=int,   help='Online eval
 parser.add_argument('--eval_summary_directory',    type=str,   help='output directory for eval summary,'
                                                                     'if empty outputs to checkpoint folder', default='')
 
-if sys.argv.__len__() == 2:
-    arg_filename_with_prefix = '@' + sys.argv[1]
-    args = parser.parse_args([arg_filename_with_prefix])
+if len(sys.argv) > 1 and not sys.argv[1].startswith('--'):
+    args = parser.parse_args(
+        ['@' + sys.argv[1]] + sys.argv[2:]
+    )
 else:
     args = parser.parse_args()
 
@@ -180,7 +197,8 @@ def checkpoint_directory():
 def gcg_checkpoint_config():
     names = (
         'use_gcg_fusion', 'gcg_channels', 'gcg_gate_type', 'gcg_beta',
-        'gcg_ablation', 'use_geometry_aux_loss', 'lambda_geo'
+        'gcg_ablation', 'use_geometry_aux_loss', 'lambda_geo',
+        'guidance_type', 'swin_large_checkpoint'
     )
     return {name: getattr(args, name) for name in names}
 
@@ -221,18 +239,18 @@ def write_gcg_diagnostics(writer, diagnostics, global_step):
         )
 
 
+def atomic_save_checkpoint(checkpoint, checkpoint_path):
+    temporary_path = checkpoint_path + '.tmp'
+    torch.save(checkpoint, temporary_path)
+    os.replace(temporary_path, checkpoint_path)
+
+
 def save_latest_checkpoint(model, optimizer, global_step,
                            best_eval_measures_higher_better,
-                           best_eval_measures_lower_better, best_eval_steps):
+                           best_eval_measures_lower_better, best_eval_steps,
+                           scaler=None):
     output_dir = checkpoint_directory()
     os.makedirs(output_dir, exist_ok=True)
-
-    for filename in os.listdir(output_dir):
-        if filename.startswith('model-') and filename[6:].isdigit():
-            os.remove(os.path.join(output_dir, filename))
-    legacy_latest_path = os.path.join(output_dir, 'model-latest')
-    if os.path.isfile(legacy_latest_path):
-        os.remove(legacy_latest_path)
 
     checkpoint = {'global_step': global_step,
                   'model': model.state_dict(),
@@ -241,10 +259,18 @@ def save_latest_checkpoint(model, optimizer, global_step,
                   'best_eval_measures_higher_better': best_eval_measures_higher_better,
                   'best_eval_measures_lower_better': best_eval_measures_lower_better,
                   'best_eval_steps': best_eval_steps}
+    if scaler is not None:
+        checkpoint['scaler'] = scaler.state_dict()
     latest_path = os.path.join(output_dir, 'model-{}'.format(global_step))
-    temporary_path = latest_path + '.tmp'
-    torch.save(checkpoint, temporary_path)
-    os.replace(temporary_path, latest_path)
+    atomic_save_checkpoint(checkpoint, latest_path)
+
+    for filename in os.listdir(output_dir):
+        if (filename.startswith('model-') and filename[6:].isdigit()
+                and filename != os.path.basename(latest_path)):
+            os.remove(os.path.join(output_dir, filename))
+    legacy_latest_path = os.path.join(output_dir, 'model-latest')
+    if os.path.isfile(legacy_latest_path):
+        os.remove(legacy_latest_path)
 
 
 def resolve_checkpoint_path(checkpoint_path):
@@ -357,7 +383,10 @@ def online_eval(model, dataloader_eval, gpu, ngpus):
                 # print('Invalid depth. continue.')
                 continue
 
-            _, _, _, _, pred_depth = model(image, focal)
+            with torch.autocast(
+                device_type='cuda', dtype=torch.float16, enabled=args.amp
+            ):
+                _, _, _, _, pred_depth = model(image, focal)
 
             pred_depth = pred_depth.cpu().numpy().squeeze()
             gt_depth = gt_depth.cpu().numpy().squeeze()
@@ -433,10 +462,15 @@ def main_worker(gpu, ngpus_per_node, args):
     checkpoint = None
     checkpoint_path = resolve_checkpoint_path(args.checkpoint_path) if args.checkpoint_path else ''
     if checkpoint_path and os.path.isfile(checkpoint_path):
-        checkpoint = torch.load(
-            checkpoint_path, map_location='cpu', weights_only=False
-        )
+        checkpoint = load_bts_checkpoint(checkpoint_path)
         load_gcg_config(args, checkpoint)
+    if args.checkpoint_path and checkpoint is None:
+        raise FileNotFoundError(
+            'Requested resume checkpoint does not exist: {}'.format(
+                checkpoint_path
+            )
+        )
+    args.load_pretrained_swin = checkpoint is None
 
     if args.lambda_geo < 0:
         raise ValueError('lambda_geo must be non-negative')
@@ -499,6 +533,9 @@ def main_worker(gpu, ngpus_per_node, args):
     optimizer = torch.optim.AdamW(
         optimizer_groups, lr=args.learning_rate, eps=args.adam_eps
     )
+    if args.amp and not torch.cuda.is_available():
+        raise RuntimeError('--amp requires CUDA')
+    scaler = torch.cuda.amp.GradScaler(enabled=args.amp)
 
     model_just_loaded = False
     if args.checkpoint_path != '':
@@ -507,6 +544,8 @@ def main_worker(gpu, ngpus_per_node, args):
             global_step = checkpoint['global_step']
             model.load_state_dict(checkpoint['model'], strict=True)
             optimizer.load_state_dict(checkpoint['optimizer'])
+            if 'scaler' in checkpoint:
+                scaler.load_state_dict(checkpoint['scaler'])
             try:
                 best_eval_measures_higher_better = checkpoint['best_eval_measures_higher_better'].cpu()
                 best_eval_measures_lower_better = checkpoint['best_eval_measures_lower_better'].cpu()
@@ -575,22 +614,26 @@ def main_worker(gpu, ngpus_per_node, args):
             )
             diagnostics = None
             geometry_loss = None
-            if args.use_geometry_aux_loss:
-                if log_gcg_diagnostics:
-                    outputs, geometry_depths, diagnostics = model(
-                        image, focal, return_geometry=True,
-                        return_diagnostics=True
+            geometry_depths = None
+            with torch.autocast(
+                device_type='cuda', dtype=torch.float16, enabled=args.amp
+            ):
+                if args.use_geometry_aux_loss:
+                    if log_gcg_diagnostics:
+                        outputs, geometry_depths, diagnostics = model(
+                            image, focal, return_geometry=True,
+                            return_diagnostics=True
+                        )
+                    else:
+                        outputs, geometry_depths = model(
+                            image, focal, return_geometry=True
+                        )
+                elif log_gcg_diagnostics:
+                    outputs, diagnostics = model(
+                        image, focal, return_diagnostics=True
                     )
                 else:
-                    outputs, geometry_depths = model(
-                        image, focal, return_geometry=True
-                    )
-            elif log_gcg_diagnostics:
-                outputs, diagnostics = model(
-                    image, focal, return_diagnostics=True
-                )
-            else:
-                outputs = model(image, focal)
+                    outputs = model(image, focal)
 
             if args.dataset == 'nyu':
                 mask = depth_gt > 0.1
@@ -598,18 +641,21 @@ def main_worker(gpu, ngpus_per_node, args):
                 mask = depth_gt > 1.0
 
             lpg8x8, lpg4x4, lpg2x2, reduc1x1, depth_est = outputs
-            loss = silog_criterion.forward(depth_est, depth_gt, mask.to(torch.bool))
+            loss = silog_criterion.forward(
+                depth_est.float(), depth_gt.float(), mask.to(torch.bool)
+            )
             if args.use_geometry_aux_loss:
                 geometry_loss = geometry_auxiliary_silog_loss(
                     geometry_depths, depth_gt, args
                 )
                 loss = loss + args.lambda_geo * geometry_loss
-            loss.backward()
+            scaler.scale(loss).backward()
             for param_group in optimizer.param_groups:
                 current_lr = (args.learning_rate - end_learning_rate) * (1 - global_step / num_total_steps) ** 0.9 + end_learning_rate
                 param_group['lr'] = current_lr
 
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
 
             if not args.multiprocessing_distributed or (args.multiprocessing_distributed and args.rank % ngpus_per_node == 0):
                 print('[epoch][s/s_per_e/gs]: [{}][{}/{}/{}], lr: {:.12f}, loss: {:.12f}'.format(epoch, step, steps_per_epoch, global_step, current_lr, loss))
@@ -661,7 +707,7 @@ def main_worker(gpu, ngpus_per_node, args):
                     save_latest_checkpoint(model, optimizer, global_step,
                                            best_eval_measures_higher_better,
                                            best_eval_measures_lower_better,
-                                           best_eval_steps)
+                                           best_eval_steps, scaler)
                     print('Saved latest checkpoint: {}'.format(
                         os.path.join(checkpoint_directory(), 'model-{}'.format(global_step))))
 
@@ -686,9 +732,6 @@ def main_worker(gpu, ngpus_per_node, args):
                         if is_best:
                             old_best_step = best_eval_steps[i]
                             old_best_name = '/model-{}-best_{}_{:.5f}'.format(old_best_step, eval_metrics[i], old_best)
-                            model_path = args.log_directory + '/' + args.model_name + old_best_name
-                            if os.path.exists(model_path):
-                                os.remove(model_path)
                             best_eval_steps[i] = global_step
                             model_save_name = '/model-{}-best_{}_{:.5f}'.format(global_step, eval_metrics[i], measure)
                             print('New best for {}. Saving model: {}'.format(eval_metrics[i], model_save_name))
@@ -700,7 +743,16 @@ def main_worker(gpu, ngpus_per_node, args):
                                           'best_eval_measures_lower_better': best_eval_measures_lower_better,
                                           'best_eval_steps': best_eval_steps
                                           }
-                            torch.save(checkpoint, args.log_directory + '/' + args.model_name + model_save_name)
+                            checkpoint['scaler'] = scaler.state_dict()
+                            new_model_path = os.path.join(
+                                checkpoint_directory(), model_save_name[1:]
+                            )
+                            atomic_save_checkpoint(checkpoint, new_model_path)
+                            old_model_path = os.path.join(
+                                checkpoint_directory(), old_best_name[1:]
+                            )
+                            if os.path.exists(old_model_path):
+                                os.remove(old_model_path)
                     eval_summary_writer.flush()
                 model.train()
                 block_print()
@@ -722,40 +774,76 @@ def main():
         print('bts_main.py is only for training. Use bts_test.py instead.')
         return -1
 
-    model_filename = args.model_name + '.py'
-    command = 'mkdir ' + args.log_directory + '/' + args.model_name
-    os.system(command)
+    if not os.path.isfile(sys.argv[1]):
+        raise FileNotFoundError(
+            'Training argument file not found: {}'.format(sys.argv[1])
+        )
+    ngpus_per_node = torch.cuda.device_count()
+    if args.encoder == 'swin_large_bts':
+        if not args.multiprocessing_distributed or ngpus_per_node != 2:
+            raise RuntimeError(
+                'Swin-Large NYU experiments require DDP with exactly two '
+                'visible GPUs'
+            )
+        if args.batch_size != 4:
+            raise ValueError(
+                'Swin-Large configs use global batch 4 (2 samples per GPU)'
+            )
+        if not args.amp:
+            raise ValueError('Swin-Large Kaggle configs require --amp')
+    if args.multiprocessing_distributed and ngpus_per_node < 1:
+        raise RuntimeError(
+            'Distributed training requires at least one visible CUDA device'
+        )
+    if ngpus_per_node > 1 and not args.multiprocessing_distributed:
+        print("This machine has more than 1 gpu. Please specify --multiprocessing_distributed, or set \'CUDA_VISIBLE_DEVICES=0\'")
+        return -1
 
-    args_out_path = args.log_directory + '/' + args.model_name + '/' + sys.argv[1]
-    command = 'cp ' + sys.argv[1] + ' ' + args_out_path
-    os.system(command)
+    model_output_directory = os.path.join(
+        args.log_directory, args.model_name
+    )
+    os.makedirs(model_output_directory, exist_ok=True)
+
+    model_filename = args.model_name + '.py'
+    shutil.copy2(
+        sys.argv[1],
+        os.path.join(
+            model_output_directory, os.path.basename(sys.argv[1])
+        )
+    )
 
     if args.checkpoint_path == '':
-        model_out_path = args.log_directory + '/' + args.model_name + '/' + model_filename
-        command = 'cp bts.py ' + model_out_path
-        os.system(command)
-        aux_out_path = args.log_directory + '/' + args.model_name + '/.'
-        command = 'cp bts_main.py ' + aux_out_path
-        os.system(command)
-        command = 'cp bts_dataloader.py ' + aux_out_path
-        os.system(command)
+        shutil.copy2(
+            'bts.py', os.path.join(model_output_directory, model_filename)
+        )
+        shutil.copy2('bts_main.py', model_output_directory)
+        shutil.copy2('bts_dataloader.py', model_output_directory)
     else:
         loaded_model_path = resolve_checkpoint_path(args.checkpoint_path)
         loaded_model_dir = os.path.dirname(loaded_model_path)
         loaded_model_name = os.path.basename(loaded_model_dir)
         loaded_model_filename = loaded_model_name + '.py'
+        source_model_path = os.path.join(
+            loaded_model_dir, loaded_model_filename
+        )
+        if not os.path.isfile(source_model_path):
+            raise FileNotFoundError(
+                'Model source for checkpoint is missing: {}'.format(
+                    source_model_path
+                )
+            )
+        shutil.copy2(
+            source_model_path,
+            os.path.join(model_output_directory, model_filename)
+        )
 
-        model_out_path = args.log_directory + '/' + args.model_name + '/' + model_filename
-        command = 'cp ' + loaded_model_dir + '/' + loaded_model_filename + ' ' + model_out_path
-        os.system(command)
+    if args.encoder == 'swin_large_bts' and not args.checkpoint_path:
+        args.swin_large_checkpoint = cache_swin_large_22k_checkpoint(
+            args.swin_large_checkpoint
+        )
 
     torch.cuda.empty_cache()
     args.distributed = args.world_size > 1 or args.multiprocessing_distributed
-
-    ngpus_per_node = torch.cuda.device_count()
-    if ngpus_per_node > 1 and not args.multiprocessing_distributed:
-        print("This machine has more than 1 gpu. Please specify --multiprocessing_distributed, or set \'CUDA_VISIBLE_DEVICES=0\'")
-        return -1
 
     if args.do_online_eval:
         print("You have specified --do_online_eval.")

@@ -18,6 +18,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as torch_nn_func
 import math
+import os
+import inspect
 
 from collections import namedtuple
 
@@ -176,10 +178,258 @@ class local_planar_guidance(nn.Module):
 
         return n4 / (n1 * u + n2 * v + n3)
 
+
+class ASPPGuidance(nn.Module):
+    def __init__(self, input_channels, max_depth, min_depth=0.1,
+                 hidden_channels=32):
+        super(ASPPGuidance, self).__init__()
+        self.max_depth = float(max_depth)
+        self.min_depth = float(min_depth)
+        if not 0 < self.min_depth < self.max_depth:
+            raise ValueError('ASPP depth bounds must satisfy 0 < min < max')
+
+        self.branches = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv2d(
+                    input_channels, hidden_channels, kernel_size=3,
+                    padding=dilation, dilation=dilation, bias=False
+                ),
+                nn.BatchNorm2d(hidden_channels),
+                nn.ReLU(inplace=True),
+            )
+            for dilation in (1, 2, 4, 8)
+        ])
+        self.fuse = nn.Sequential(
+            nn.Conv2d(hidden_channels * len(self.branches), hidden_channels,
+                      kernel_size=1, bias=False),
+            nn.BatchNorm2d(hidden_channels),
+            nn.ReLU(inplace=True),
+        )
+        self.predict = nn.Conv2d(hidden_channels, 1, kernel_size=3, padding=1)
+
+    def forward(self, feature, output_size):
+        contextual = torch.cat(
+            [branch(feature) for branch in self.branches], dim=1
+        )
+        logits = self.predict(self.fuse(contextual))
+        logits = torch_nn_func.interpolate(
+            logits, size=output_size, mode='bilinear', align_corners=False
+        )
+        return self.min_depth + torch.sigmoid(logits) * (
+            self.max_depth - self.min_depth
+        )
+
+
+SWIN_LARGE_22K_URL = (
+    'https://github.com/SwinTransformer/storage/releases/download/v1.0.0/'
+    'swin_large_patch4_window7_224_22k.pth'
+)
+SWIN_LARGE_22K_MODEL = 'swin_large_patch4_window7_224.ms_in22k'
+
+
+def cache_swin_large_22k_checkpoint(checkpoint_path=''):
+    if checkpoint_path:
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(
+                'Swin-Large ImageNet-22K checkpoint not found: {}'.format(
+                    checkpoint_path
+                )
+            )
+        return checkpoint_path
+    torch.hub.load_state_dict_from_url(
+        SWIN_LARGE_22K_URL,
+        map_location='cpu',
+        progress=True,
+        check_hash=False,
+    )
+    cached_path = os.path.join(
+        torch.hub.get_dir(), 'checkpoints',
+        os.path.basename(SWIN_LARGE_22K_URL)
+    )
+    if not os.path.isfile(cached_path):
+        raise RuntimeError(
+            'Swin-Large checkpoint download completed without a cache file: '
+            '{}'.format(cached_path)
+        )
+    return cached_path
+
+
+def load_bts_checkpoint(path):
+    load_kwargs = {'map_location': 'cpu'}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        load_kwargs['weights_only'] = False
+    return torch.load(path, **load_kwargs)
+
+
+def load_swin_large_22k_weights(model, checkpoint_path=''):
+    if checkpoint_path:
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(
+                'Swin-Large ImageNet-22K checkpoint not found: {}'.format(
+                    checkpoint_path
+                )
+            )
+        checkpoint = load_bts_checkpoint(checkpoint_path)
+    else:
+        checkpoint = torch.hub.load_state_dict_from_url(
+            SWIN_LARGE_22K_URL,
+            map_location='cpu',
+            progress=True,
+            check_hash=False,
+        )
+
+    state_dict = checkpoint
+    for wrapper_key in ('model', 'state_dict'):
+        if isinstance(state_dict, dict) and wrapper_key in state_dict:
+            state_dict = state_dict[wrapper_key]
+            break
+    if not isinstance(state_dict, dict):
+        raise TypeError('Swin-Large checkpoint must contain a state dictionary')
+
+    try:
+        from timm.models.swin_transformer import checkpoint_filter_fn
+    except ImportError as error:
+        raise ImportError(
+            'The installed timm version does not expose Swin checkpoint conversion'
+        ) from error
+    unwrapped_state = {}
+    for key, value in state_dict.items():
+        normalized_key = key
+        while normalized_key.startswith('module.'):
+            normalized_key = normalized_key[len('module.'):]
+        unwrapped_state[normalized_key] = value
+    state_dict = checkpoint_filter_fn(unwrapped_state, model)
+
+    model_state = model.state_dict()
+    compatible_state = {}
+    ignored_keys = []
+    shape_mismatches = []
+    for key, value in state_dict.items():
+        normalized_key = key
+        if normalized_key.startswith('head.'):
+            ignored_keys.append(normalized_key)
+            continue
+        if normalized_key not in model_state:
+            if ('relative_position_index' in normalized_key
+                    or normalized_key.endswith('attn_mask')):
+                ignored_keys.append(normalized_key)
+                continue
+            raise RuntimeError(
+                'Unexpected Swin-Large checkpoint key: {}'.format(
+                    normalized_key
+                )
+            )
+        if model_state[normalized_key].shape != value.shape:
+            shape_mismatches.append(
+                '{}: checkpoint {}, model {}'.format(
+                    normalized_key, tuple(value.shape),
+                    tuple(model_state[normalized_key].shape)
+                )
+            )
+            continue
+        compatible_state[normalized_key] = value
+
+    if shape_mismatches:
+        raise RuntimeError(
+            'Swin-Large checkpoint tensor shape mismatch: {}'.format(
+                '; '.join(shape_mismatches[:10])
+            )
+        )
+
+    incompatible = model.load_state_dict(compatible_state, strict=False)
+    missing_keys = list(incompatible.missing_keys)
+    unexpected_keys = list(incompatible.unexpected_keys)
+    allowed_missing = {'head.weight', 'head.bias'}
+    unexpected_keys.extend(ignored_keys)
+    unresolved_missing = [
+        key for key in missing_keys if key not in allowed_missing
+    ]
+    unresolved_unexpected = [
+        key for key in unexpected_keys
+        if not key.startswith('head.')
+        and 'relative_position_index' not in key
+        and not key.endswith('attn_mask')
+    ]
+    print(
+        'Loaded Swin-Large ImageNet-22K weights from {}: {} tensors; '
+        'missing keys: {}; unexpected/ignored keys: {}'.format(
+            checkpoint_path or SWIN_LARGE_22K_URL,
+            len(compatible_state), missing_keys, unexpected_keys
+        )
+    )
+    if unresolved_missing or unresolved_unexpected:
+        raise RuntimeError(
+            'Incomplete Swin-Large pretrained load; missing={}, unexpected={}'
+            .format(unresolved_missing, unresolved_unexpected)
+        )
+    if not compatible_state:
+        raise RuntimeError('No Swin-Large pretrained tensors were loaded')
+    return {
+        'loaded_tensors': len(compatible_state),
+        'missing_keys': missing_keys,
+        'unexpected_keys': unexpected_keys,
+    }
+
+
+class swin_large_encoder(nn.Module):
+    def __init__(self, params):
+        super(swin_large_encoder, self).__init__()
+        try:
+            import timm
+        except ImportError as error:
+            raise ImportError(
+                'Swin-Large requires timm; install timm==1.0.15'
+            ) from error
+
+        self.base_model = timm.create_model(
+            SWIN_LARGE_22K_MODEL,
+            pretrained=False,
+            num_classes=0,
+            img_size=(416, 544),
+            strict_img_size=False,
+        )
+        self.swin_pos_drop = getattr(
+            self.base_model, 'pos_drop', nn.Identity()
+        )
+        self.pretrained_report = None
+        if getattr(params, 'load_pretrained_swin', True):
+            checkpoint_path = getattr(params, 'swin_large_checkpoint', '')
+            self.pretrained_report = load_swin_large_22k_weights(
+                self.base_model, checkpoint_path
+            )
+        self.swin_h2_adapter = nn.ConvTranspose2d(
+            192, 48, kernel_size=2, stride=2
+        )
+        self.feat_out_channels = [48, 192, 384, 768, 1536]
+
+    def forward(self, x):
+        feature = self.base_model.patch_embed(x)
+        feature = self.swin_pos_drop(feature)
+        stages = []
+        for index, layer in enumerate(self.base_model.layers):
+            feature = layer(feature)
+            if index == len(self.base_model.layers) - 1:
+                feature = self.base_model.norm(feature)
+            stage = feature.permute(0, 3, 1, 2).contiguous()
+            stride = (4, 8, 16, 32)[index]
+            expected_size = (x.shape[-2] // stride, x.shape[-1] // stride)
+            if tuple(stage.shape[-2:]) != expected_size:
+                raise RuntimeError(
+                    'Swin-Large stride {} feature shape {}; expected {}'.format(
+                        stride, tuple(stage.shape[-2:]), expected_size
+                    )
+                )
+            stages.append(stage)
+        return [self.swin_h2_adapter(stages[0])] + stages
+
+
 class bts(nn.Module):
     def __init__(self, params, feat_out_channels, num_features=512):
         super(bts, self).__init__()
         self.params = params
+        self.guidance_type = getattr(params, 'guidance_type', 'lpg')
+        if self.guidance_type not in ('lpg', 'aspp'):
+            raise ValueError('guidance_type must be lpg or aspp')
 
         self.upconv5    = upconv(feat_out_channels[4], num_features)
         self.bn5        = nn.BatchNorm2d(num_features, momentum=0.01, affine=True, eps=1.1e-5)
@@ -200,14 +450,27 @@ class bts(nn.Module):
         self.daspp_conv = torch.nn.Sequential(nn.Conv2d(num_features + num_features // 2 + num_features // 4, num_features // 4, 3, 1, 1, bias=False),
                                               nn.ELU())
         self.reduc8x8   = reduction_1x1(num_features // 4, num_features // 4, self.params.max_depth)
-        self.lpg8x8     = local_planar_guidance(8)
+        if self.guidance_type == 'lpg':
+            self.lpg8x8 = local_planar_guidance(8)
+            self.lpg4x4 = local_planar_guidance(4)
+            self.lpg2x2 = local_planar_guidance(2)
+            self.aspp_guidance = None
+        else:
+            min_depth = 0.1 if params.dataset == 'nyu' else 1.0
+            self.lpg8x8 = None
+            self.lpg4x4 = None
+            self.lpg2x2 = None
+            self.aspp_guidance = nn.ModuleList([
+                ASPPGuidance(4, params.max_depth, min_depth),
+                ASPPGuidance(4, params.max_depth, min_depth),
+                ASPPGuidance(4, params.max_depth, min_depth),
+            ])
         
         self.upconv3    = upconv(num_features // 4, num_features // 4)
         self.bn3        = nn.BatchNorm2d(num_features // 4, momentum=0.01, affine=True, eps=1.1e-5)
         self.conv3      = torch.nn.Sequential(nn.Conv2d(num_features // 4 + feat_out_channels[1] + 1, num_features // 4, 3, 1, 1, bias=False),
                                               nn.ELU())
         self.reduc4x4   = reduction_1x1(num_features // 4, num_features // 8, self.params.max_depth)
-        self.lpg4x4     = local_planar_guidance(4)
         
         self.upconv2    = upconv(num_features // 4, num_features // 8)
         self.bn2        = nn.BatchNorm2d(num_features // 8, momentum=0.01, affine=True, eps=1.1e-5)
@@ -215,7 +478,6 @@ class bts(nn.Module):
                                               nn.ELU())
         
         self.reduc2x2   = reduction_1x1(num_features // 8, num_features // 16, self.params.max_depth)
-        self.lpg2x2     = local_planar_guidance(2)
         
         self.upconv1    = upconv(num_features // 8, num_features // 16)
         self.reduc1x1   = reduction_1x1(num_features // 16, num_features // 32, self.params.max_depth, is_final=True)
@@ -251,12 +513,20 @@ class bts(nn.Module):
         daspp_feat = self.daspp_conv(concat4_daspp)
         
         reduc8x8 = self.reduc8x8(daspp_feat)
-        plane_normal_8x8 = reduc8x8[:, :3, :, :]
-        plane_normal_8x8 = torch_nn_func.normalize(plane_normal_8x8, 2, 1)
-        plane_dist_8x8 = reduc8x8[:, 3, :, :]
-        plane_eq_8x8 = torch.cat([plane_normal_8x8, plane_dist_8x8.unsqueeze(1)], 1)
-        depth_8x8 = self.lpg8x8(plane_eq_8x8, focal)
-        depth_8x8_scaled = depth_8x8.unsqueeze(1) / self.params.max_depth
+        plane_eq_8x8 = reduc8x8
+        plane_eq_8x8 = torch.cat([
+            torch_nn_func.normalize(plane_eq_8x8[:, :3, :, :], 2, 1),
+            plane_eq_8x8[:, 3:4, :, :],
+        ], dim=1)
+        if self.guidance_type == 'lpg':
+            depth_8x8 = self.lpg8x8(plane_eq_8x8, focal)
+            depth_8x8_scaled = depth_8x8.unsqueeze(1) / self.params.max_depth
+        else:
+            depth_8x8 = self.aspp_guidance[0](
+                plane_eq_8x8, (features[0].shape[-2] * 2,
+                               features[0].shape[-1] * 2)
+            )
+            depth_8x8_scaled = depth_8x8 / self.params.max_depth
         depth_8x8_scaled_ds = torch_nn_func.interpolate(depth_8x8_scaled, scale_factor=0.25, mode='nearest')
         
         upconv3 = self.upconv3(daspp_feat) # H/4
@@ -265,12 +535,19 @@ class bts(nn.Module):
         iconv3 = self.conv3(concat3)
         
         reduc4x4 = self.reduc4x4(iconv3)
-        plane_normal_4x4 = reduc4x4[:, :3, :, :]
-        plane_normal_4x4 = torch_nn_func.normalize(plane_normal_4x4, 2, 1)
-        plane_dist_4x4 = reduc4x4[:, 3, :, :]
-        plane_eq_4x4 = torch.cat([plane_normal_4x4, plane_dist_4x4.unsqueeze(1)], 1)
-        depth_4x4 = self.lpg4x4(plane_eq_4x4, focal)
-        depth_4x4_scaled = depth_4x4.unsqueeze(1) / self.params.max_depth
+        plane_eq_4x4 = torch.cat([
+            torch_nn_func.normalize(reduc4x4[:, :3, :, :], 2, 1),
+            reduc4x4[:, 3:4, :, :],
+        ], dim=1)
+        if self.guidance_type == 'lpg':
+            depth_4x4 = self.lpg4x4(plane_eq_4x4, focal)
+            depth_4x4_scaled = depth_4x4.unsqueeze(1) / self.params.max_depth
+        else:
+            depth_4x4 = self.aspp_guidance[1](
+                plane_eq_4x4, (features[0].shape[-2] * 2,
+                               features[0].shape[-1] * 2)
+            )
+            depth_4x4_scaled = depth_4x4 / self.params.max_depth
         depth_4x4_scaled_ds = torch_nn_func.interpolate(depth_4x4_scaled, scale_factor=0.5, mode='nearest')
         
         upconv2 = self.upconv2(iconv3) # H/2
@@ -279,12 +556,19 @@ class bts(nn.Module):
         iconv2 = self.conv2(concat2)
         
         reduc2x2 = self.reduc2x2(iconv2)
-        plane_normal_2x2 = reduc2x2[:, :3, :, :]
-        plane_normal_2x2 = torch_nn_func.normalize(plane_normal_2x2, 2, 1)
-        plane_dist_2x2 = reduc2x2[:, 3, :, :]
-        plane_eq_2x2 = torch.cat([plane_normal_2x2, plane_dist_2x2.unsqueeze(1)], 1)
-        depth_2x2 = self.lpg2x2(plane_eq_2x2, focal)
-        depth_2x2_scaled = depth_2x2.unsqueeze(1) / self.params.max_depth
+        plane_eq_2x2 = torch.cat([
+            torch_nn_func.normalize(reduc2x2[:, :3, :, :], 2, 1),
+            reduc2x2[:, 3:4, :, :],
+        ], dim=1)
+        if self.guidance_type == 'lpg':
+            depth_2x2 = self.lpg2x2(plane_eq_2x2, focal)
+            depth_2x2_scaled = depth_2x2.unsqueeze(1) / self.params.max_depth
+        else:
+            depth_2x2 = self.aspp_guidance[2](
+                plane_eq_2x2, (features[0].shape[-2] * 2,
+                               features[0].shape[-1] * 2)
+            )
+            depth_2x2_scaled = depth_2x2 / self.params.max_depth
         
         upconv1 = self.upconv1(iconv2)
         reduc1x1 = self.reduc1x1(upconv1)
@@ -335,6 +619,9 @@ class encoder(nn.Module):
             self.swin_features = self.base_model.features
             self.swin_h2_adapter = nn.ConvTranspose2d(96, 48, kernel_size=2, stride=2)
             self.feat_out_channels = [48, 96, 192, 384, 768]
+        elif params.encoder == 'swin_large_bts':
+            self.swin_large = swin_large_encoder(params)
+            self.feat_out_channels = self.swin_large.feat_out_channels
         else:
             raise ValueError('Not supported encoder: {}'.format(params.encoder))
 
@@ -361,6 +648,8 @@ class encoder(nn.Module):
     def forward(self, x):
         if self.params.encoder == 'swin_tiny_bts':
             return self._forward_swin(x)
+        if self.params.encoder == 'swin_large_bts':
+            return self.swin_large(x)
         feature = x
         skip_feat = []
         i = 1

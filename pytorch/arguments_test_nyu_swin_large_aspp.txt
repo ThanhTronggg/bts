@@ -1,0 +1,10 @@
+--encoder swin_large_bts
+--guidance_type aspp
+--data_path /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/test/
+--dataset nyu
+--filenames_file ../train_test_inputs/nyudepthv2_official_test_files_with_gt.txt
+--model_name bts_nyu_v2_swin_large_aspp
+--input_height 416
+--input_width 544
+--max_depth 10
+--bts_size 512

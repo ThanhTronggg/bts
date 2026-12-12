@@ -49,6 +49,9 @@ parser.convert_arg_line_to_args = convert_arg_line_to_args
 parser.add_argument('--model_name', type=str, help='model name', default='bts_nyu_v2')
 parser.add_argument('--encoder', type=str, help='type of encoder, vgg or desenet121_bts or densenet161_bts',
                     default='densenet161_bts')
+parser.add_argument('--guidance_type', type=str, choices=('lpg', 'aspp'),
+                    default='lpg')
+parser.add_argument('--swin_large_checkpoint', type=str, default='')
 parser.add_argument('--data_path', type=str, help='path to the data', required=True)
 parser.add_argument('--filenames_file', type=str, help='path to the filenames text file', required=True)
 parser.add_argument('--input_height', type=int, help='input height', default=480)
@@ -60,9 +63,10 @@ parser.add_argument('--do_kb_crop', help='if set, crop input images as kitti ben
 parser.add_argument('--save_lpg', help='if set, save outputs from lpg layers', action='store_true')
 parser.add_argument('--bts_size', type=int,   help='initial num_filters in bts', default=512)
 
-if sys.argv.__len__() == 2:
-    arg_filename_with_prefix = '@' + sys.argv[1]
-    args = parser.parse_args([arg_filename_with_prefix])
+if len(sys.argv) > 1 and not sys.argv[1].startswith('--'):
+    args = parser.parse_args(
+        ['@' + sys.argv[1]] + sys.argv[2:]
+    )
 else:
     args = parser.parse_args()
 
@@ -87,10 +91,9 @@ def test(params):
     args.mode = 'test'
     dataloader = BtsDataLoader(args, 'test')
 
-    checkpoint = torch.load(
-        args.checkpoint_path, map_location='cpu', weights_only=False
-    )
+    checkpoint = load_bts_checkpoint(args.checkpoint_path)
     load_gcg_config(args, checkpoint)
+    args.load_pretrained_swin = False
 
     model = BtsModel(params=args)
     model = torch.nn.DataParallel(model)
