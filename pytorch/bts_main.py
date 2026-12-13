@@ -19,9 +19,9 @@ import argparse
 import datetime
 import sys
 import os
+import shutil
 
 import torch
-import torch.nn as nn
 import torch.nn.utils as utils
 
 import torch.backends.cudnn as cudnn
@@ -35,28 +35,8 @@ import matplotlib.cm
 import threading
 from tqdm import tqdm
 
-from bts import BtsModel
+from bts import BtsModel, load_bts_checkpoint, silog_loss
 from bts_dataloader import *
-
-
-class berhu_loss(nn.Module):
-    def __init__(self, threshold_ratio=0.2):
-        super(berhu_loss, self).__init__()
-        self.threshold_ratio = threshold_ratio
-
-    def forward(self, depth_est, depth_gt, mask):
-        error = torch.abs(depth_est[mask] - depth_gt[mask])
-        if error.numel() == 0:
-            raise ValueError("BerHu loss requires at least one valid depth pixel")
-
-        threshold = self.threshold_ratio * error.detach().max()
-        threshold = threshold.clamp_min(torch.finfo(error.dtype).eps)
-        loss = torch.where(
-            error <= threshold,
-            error,
-            (error.square() + threshold.square()) / (2 * threshold)
-        )
-        return loss.mean()
 
 
 def convert_arg_line_to_args(arg_line):
@@ -134,9 +114,8 @@ parser.add_argument('--eval_freq',                 type=int,   help='Online eval
 parser.add_argument('--eval_summary_directory',    type=str,   help='output directory for eval summary,'
                                                                     'if empty outputs to checkpoint folder', default='')
 
-if sys.argv.__len__() == 2:
-    arg_filename_with_prefix = '@' + sys.argv[1]
-    args = parser.parse_args([arg_filename_with_prefix])
+if len(sys.argv) > 1 and not sys.argv[1].startswith('--'):
+    args = parser.parse_args(['@' + sys.argv[1]] + sys.argv[2:])
 else:
     args = parser.parse_args()
 
@@ -195,13 +174,6 @@ def save_latest_checkpoint(model, optimizer, global_step,
     output_dir = checkpoint_directory()
     os.makedirs(output_dir, exist_ok=True)
 
-    for filename in os.listdir(output_dir):
-        if filename.startswith('model-') and filename[6:].isdigit():
-            os.remove(os.path.join(output_dir, filename))
-    legacy_latest_path = os.path.join(output_dir, 'model-latest')
-    if os.path.isfile(legacy_latest_path):
-        os.remove(legacy_latest_path)
-
     checkpoint = {'global_step': global_step,
                   'model': model.state_dict(),
                   'optimizer': optimizer.state_dict(),
@@ -212,6 +184,14 @@ def save_latest_checkpoint(model, optimizer, global_step,
     temporary_path = latest_path + '.tmp'
     torch.save(checkpoint, temporary_path)
     os.replace(temporary_path, latest_path)
+
+    for filename in os.listdir(output_dir):
+        if (filename.startswith('model-') and filename[6:].isdigit()
+                and filename != os.path.basename(latest_path)):
+            os.remove(os.path.join(output_dir, filename))
+    legacy_latest_path = os.path.join(output_dir, 'model-latest')
+    if os.path.isfile(legacy_latest_path):
+        os.remove(legacy_latest_path)
 
 
 def resolve_checkpoint_path(checkpoint_path):
@@ -443,10 +423,12 @@ def main_worker(gpu, ngpus_per_node, args):
         if os.path.isfile(checkpoint_path):
             print("Loading checkpoint '{}'".format(checkpoint_path))
             if args.gpu is None:
-                checkpoint = torch.load(checkpoint_path)
+                checkpoint = load_bts_checkpoint(checkpoint_path)
             else:
                 loc = 'cuda:{}'.format(args.gpu)
-                checkpoint = torch.load(checkpoint_path, map_location=loc)
+                checkpoint = load_bts_checkpoint(
+                    checkpoint_path, map_location=loc
+                )
             global_step = checkpoint['global_step']
             model.load_state_dict(checkpoint['model'])
             optimizer.load_state_dict(checkpoint['optimizer'])
@@ -459,7 +441,11 @@ def main_worker(gpu, ngpus_per_node, args):
 
             print("Loaded checkpoint '{}' (global_step {})".format(checkpoint_path, checkpoint['global_step']))
         else:
-            print("No checkpoint found at '{}'".format(checkpoint_path))
+            raise FileNotFoundError(
+                'Requested resume checkpoint does not exist: {}'.format(
+                    checkpoint_path
+                )
+            )
         model_just_loaded = True
 
     if args.retrain:
@@ -480,7 +466,7 @@ def main_worker(gpu, ngpus_per_node, args):
                 eval_summary_path = os.path.join(args.log_directory, 'eval')
             eval_summary_writer = SummaryWriter(eval_summary_path, flush_secs=30)
 
-    berhu_criterion = berhu_loss()
+    silog_criterion = silog_loss(variance_focus=args.variance_focus)
 
     start_time = time.time()
     duration = 0
@@ -517,7 +503,7 @@ def main_worker(gpu, ngpus_per_node, args):
             else:
                 mask = depth_gt > 1.0
 
-            loss = berhu_criterion(depth_est, depth_gt, mask.to(torch.bool))
+            loss = silog_criterion(depth_est, depth_gt, mask.to(torch.bool))
             loss.backward()
             for param_group in optimizer.param_groups:
                 current_lr = (args.learning_rate - end_learning_rate) * (1 - global_step / num_total_steps) ** 0.9 + end_learning_rate
@@ -526,7 +512,7 @@ def main_worker(gpu, ngpus_per_node, args):
             optimizer.step()
 
             if not args.multiprocessing_distributed or (args.multiprocessing_distributed and args.rank % ngpus_per_node == 0):
-                print('[epoch][s/s_per_e/gs]: [{}][{}/{}/{}], lr: {:.12f}, berhu_loss: {:.12f}'.format(epoch, step, steps_per_epoch, global_step, current_lr, loss))
+                print('[epoch][s/s_per_e/gs]: [{}][{}/{}/{}], lr: {:.12f}, silog_loss: {:.12f}'.format(epoch, step, steps_per_epoch, global_step, current_lr, loss))
                 if np.isnan(loss.cpu().item()):
                     print('NaN in loss occurred. Aborting training.')
                     return -1
@@ -542,12 +528,12 @@ def main_worker(gpu, ngpus_per_node, args):
                 training_time_left = (num_total_steps / global_step - 1.0) * time_sofar
                 if not args.multiprocessing_distributed or (args.multiprocessing_distributed and args.rank % ngpus_per_node == 0):
                     print("{}".format(args.model_name))
-                print_string = 'GPU: {} | examples/s: {:4.2f} | berhu_loss: {:.5f} | var sum: {:.3f} avg: {:.3f} | time elapsed: {:.2f}h | time left: {:.2f}h'
+                print_string = 'GPU: {} | examples/s: {:4.2f} | silog_loss: {:.5f} | var sum: {:.3f} avg: {:.3f} | time elapsed: {:.2f}h | time left: {:.2f}h'
                 print(print_string.format(args.gpu, examples_per_sec, loss, var_sum, var_sum/var_cnt, time_sofar, training_time_left))
 
                 if not args.multiprocessing_distributed or (args.multiprocessing_distributed
                                                             and args.rank % ngpus_per_node == 0):
-                    writer.add_scalar('berhu_loss', loss, global_step)
+                    writer.add_scalar('silog_loss', loss, global_step)
                     writer.add_scalar('learning_rate', current_lr, global_step)
                     writer.add_scalar('var average', var_sum/var_cnt, global_step)
                     depth_gt = torch.where(depth_gt < 1e-3, depth_gt * 0 + 1e3, depth_gt)
@@ -626,32 +612,39 @@ def main():
         print('bts_main.py is only for training. Use bts_test.py instead.')
         return -1
 
+    if len(sys.argv) < 2 or not os.path.isfile(sys.argv[1]):
+        raise FileNotFoundError('Training config file is missing')
+    model_output_directory = checkpoint_directory()
+    os.makedirs(model_output_directory, exist_ok=True)
+    shutil.copy2(
+        sys.argv[1],
+        os.path.join(model_output_directory, os.path.basename(sys.argv[1]))
+    )
     model_filename = args.model_name + '.py'
-    command = 'mkdir ' + args.log_directory + '/' + args.model_name
-    os.system(command)
-
-    args_out_path = args.log_directory + '/' + args.model_name + '/' + sys.argv[1]
-    command = 'cp ' + sys.argv[1] + ' ' + args_out_path
-    os.system(command)
 
     if args.checkpoint_path == '':
-        model_out_path = args.log_directory + '/' + args.model_name + '/' + model_filename
-        command = 'cp bts.py ' + model_out_path
-        os.system(command)
-        aux_out_path = args.log_directory + '/' + args.model_name + '/.'
-        command = 'cp bts_main.py ' + aux_out_path
-        os.system(command)
-        command = 'cp bts_dataloader.py ' + aux_out_path
-        os.system(command)
+        shutil.copy2('bts.py', os.path.join(model_output_directory, model_filename))
+        shutil.copy2('bts_main.py', model_output_directory)
+        shutil.copy2('bts_dataloader.py', model_output_directory)
     else:
         loaded_model_path = resolve_checkpoint_path(args.checkpoint_path)
         loaded_model_dir = os.path.dirname(loaded_model_path)
         loaded_model_name = os.path.basename(loaded_model_dir)
         loaded_model_filename = loaded_model_name + '.py'
 
-        model_out_path = args.log_directory + '/' + args.model_name + '/' + model_filename
-        command = 'cp ' + loaded_model_dir + '/' + loaded_model_filename + ' ' + model_out_path
-        os.system(command)
+        source_model_path = os.path.join(
+            loaded_model_dir, loaded_model_filename
+        )
+        if not os.path.isfile(source_model_path):
+            raise FileNotFoundError(
+                'Model source for checkpoint is missing: {}'.format(
+                    source_model_path
+                )
+            )
+        shutil.copy2(
+            source_model_path,
+            os.path.join(model_output_directory, model_filename)
+        )
 
     torch.cuda.empty_cache()
     args.distributed = args.world_size > 1 or args.multiprocessing_distributed

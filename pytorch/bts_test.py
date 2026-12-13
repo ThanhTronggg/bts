@@ -26,6 +26,7 @@ import sys
 import torch
 import torch.nn as nn
 from torch.autograd import Variable
+from bts import load_bts_checkpoint
 from bts_dataloader import *
 
 import errno
@@ -59,9 +60,8 @@ parser.add_argument('--do_kb_crop', help='if set, crop input images as kitti ben
 parser.add_argument('--save_lpg', help='if set, save outputs from lpg layers', action='store_true')
 parser.add_argument('--bts_size', type=int,   help='initial num_filters in bts', default=512)
 
-if sys.argv.__len__() == 2:
-    arg_filename_with_prefix = '@' + sys.argv[1]
-    args = parser.parse_args([arg_filename_with_prefix])
+if len(sys.argv) > 1 and not sys.argv[1].startswith('--'):
+    args = parser.parse_args(['@' + sys.argv[1]] + sys.argv[2:])
 else:
     args = parser.parse_args()
 
@@ -89,7 +89,7 @@ def test(params):
     model = BtsModel(params=args)
     model = torch.nn.DataParallel(model)
     
-    checkpoint = torch.load(args.checkpoint_path)
+    checkpoint = load_bts_checkpoint(args.checkpoint_path)
     model.load_state_dict(checkpoint['model'])
     model.eval()
     model.cuda()

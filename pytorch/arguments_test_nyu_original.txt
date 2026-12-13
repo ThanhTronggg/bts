@@ -1,0 +1,10 @@
+--encoder densenet161_bts
+--data_path /kaggle/input/datasets/tronggg/nyu-depth-v2-official-splits/nyu-depth-v2-official-splits/nyu_depth_v2/official_splits/test/
+--dataset nyu
+--filenames_file ../train_test_inputs/nyudepthv2_official_test_files_with_gt.txt
+--model_name bts_nyu_original
+--input_height 416
+--input_width 544
+--max_depth 10
+--bts_size 512
+--checkpoint_path /kaggle/working/bts_nyu_original/bts_nyu_original/model-500

@@ -18,8 +18,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as torch_nn_func
 import math
+import inspect
 
 from collections import namedtuple
+
+
+def load_bts_checkpoint(path, map_location='cpu'):
+    load_kwargs = {'map_location': map_location}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        load_kwargs['weights_only'] = False
+    return torch.load(path, **load_kwargs)
 
 
 # This sets the batch norm layers in pytorch as if {'is_training': False, 'scale': True} in tensorflow
@@ -137,10 +145,10 @@ class local_planar_guidance(nn.Module):
         n3 = plane_eq_expanded[:, 2, :, :]
         n4 = plane_eq_expanded[:, 3, :, :]
         
-        u = self.u.repeat(plane_eq.size(0), plane_eq.size(2) * int(self.upratio), plane_eq.size(3)).cuda()
+        u = self.u.repeat(plane_eq.size(0), plane_eq.size(2) * int(self.upratio), plane_eq.size(3)).to(device=plane_eq.device)
         u = (u - (self.upratio - 1) * 0.5) / self.upratio
         
-        v = self.v.repeat(plane_eq.size(0), plane_eq.size(2), plane_eq.size(3) * int(self.upratio)).cuda()
+        v = self.v.repeat(plane_eq.size(0), plane_eq.size(2), plane_eq.size(3) * int(self.upratio)).to(device=plane_eq.device)
         v = (v - (self.upratio - 1) * 0.5) / self.upratio
 
         return n4 / (n1 * u + n2 * v + n3)
